@@ -88,7 +88,6 @@ const MIGRATIONS: Migration[] = [
         name TEXT NOT NULL,
         slug TEXT NOT NULL UNIQUE,
         timezone TEXT NOT NULL DEFAULT 'America/Los_Angeles',
-        sandbox_mode INTEGER NOT NULL DEFAULT 1,
         gemini_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
         external_image_provider_url TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -115,8 +114,7 @@ const MIGRATIONS: Migration[] = [
         encrypted_user_token TEXT NOT NULL,
         token_type TEXT NOT NULL DEFAULT 'long_lived',
         token_expires_at TEXT,
-        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'EXPIRING_SOON', 'EXPIRED', 'REAUTH_REQUIRED', 'DISCONNECTED', 'SANDBOX')),
-        is_sandbox INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'EXPIRING_SOON', 'EXPIRED', 'REAUTH_REQUIRED', 'DISCONNECTED')),
         last_checked_at TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -135,9 +133,8 @@ const MIGRATIONS: Migration[] = [
         picture_url TEXT,
         followers_count INTEGER NOT NULL DEFAULT 0,
         encrypted_page_token TEXT NOT NULL,
-        connection_status TEXT NOT NULL DEFAULT 'CONNECTED' CHECK (connection_status IN ('CONNECTED', 'EXPIRING_SOON', 'TOKEN_EXPIRED', 'PERMISSION_WARNING', 'DISCONNECTED', 'PAUSED', 'SANDBOX')),
+        connection_status TEXT NOT NULL DEFAULT 'CONNECTED' CHECK (connection_status IN ('CONNECTED', 'EXPIRING_SOON', 'TOKEN_EXPIRED', 'PERMISSION_WARNING', 'DISCONNECTED', 'PAUSED')),
         health_score INTEGER NOT NULL DEFAULT 100,
-        is_sandbox INTEGER NOT NULL DEFAULT 0,
         auto_publish_enabled INTEGER NOT NULL DEFAULT 0,
         auto_reply_enabled INTEGER NOT NULL DEFAULT 1,
         research_enabled INTEGER NOT NULL DEFAULT 1,
@@ -325,7 +322,7 @@ const MIGRATIONS: Migration[] = [
         content_id TEXT NOT NULL REFERENCES generated_content(id) ON DELETE CASCADE,
         meta_post_id TEXT,
         permalink_url TEXT,
-        publish_mode TEXT NOT NULL CHECK (publish_mode IN ('LIVE_META', 'SANDBOX')),
+        publish_mode TEXT NOT NULL CHECK (publish_mode IN ('LIVE_META')),
         status TEXT NOT NULL CHECK (status IN ('PUBLISHED', 'FAILED', 'RETRY_PENDING')),
         idempotency_key TEXT NOT NULL UNIQUE,
         attempts INTEGER NOT NULL DEFAULT 1,
@@ -388,7 +385,7 @@ const MIGRATIONS: Migration[] = [
         reply_mode TEXT NOT NULL CHECK (reply_mode IN ('AUTONOMOUS', 'MANUAL_APPROVED')),
         meta_reply_id TEXT,
         idempotency_key TEXT NOT NULL UNIQUE,
-        status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'SANDBOX_SENT', 'FAILED', 'BLOCKED_SAFETY')),
+        status TEXT NOT NULL DEFAULT 'SENT' CHECK (status IN ('SENT', 'FAILED', 'BLOCKED_SAFETY')),
         error_message TEXT,
         sent_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
@@ -439,7 +436,7 @@ const MIGRATIONS: Migration[] = [
         link_clicks INTEGER NOT NULL DEFAULT 0,
         followers_total INTEGER NOT NULL DEFAULT 0,
         follower_growth INTEGER NOT NULL DEFAULT 0,
-        source_mode TEXT NOT NULL DEFAULT 'SANDBOX' CHECK (source_mode IN ('LIVE_META', 'SANDBOX')),
+        source_mode TEXT NOT NULL DEFAULT 'LIVE_META' CHECK (source_mode IN ('LIVE_META')),
         synced_at TEXT NOT NULL DEFAULT (datetime('now')),
         UNIQUE(page_id, metric_date)
       );
@@ -1149,6 +1146,15 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE generated_content ADD COLUMN risk_classification TEXT NOT NULL DEFAULT 'MEDIUM' CHECK (risk_classification IN ('LOW','MEDIUM','HIGH'));
     `,
   },
+  {
+    version: 12,
+    name: 'drop_unused_sandbox_columns',
+    sql: `
+      ALTER TABLE facebook_connections DROP COLUMN is_sandbox;
+      ALTER TABLE facebook_pages DROP COLUMN is_sandbox;
+      ALTER TABLE workspaces DROP COLUMN sandbox_mode;
+    `,
+  },
 ];
 
 function runMigrations(db: DatabaseSync): void {
@@ -1167,19 +1173,27 @@ function runMigrations(db: DatabaseSync): void {
   }
 
   for (const migration of MIGRATIONS) {
-    if (!applied.has(migration.version)) {
-      db.exec('BEGIN;');
+    if (applied.has(migration.version)) continue;
+    db.exec('BEGIN;');
+    try {
       try {
         db.exec(migration.sql);
-        db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(
-          migration.version,
-          migration.name
-        );
-        db.exec('COMMIT;');
-      } catch (err) {
-        db.exec('ROLLBACK;');
-        throw err;
+      } catch (err: any) {
+        // Idempotent DROP COLUMN: on fresh databases the column was never
+        // created, so the drop is a no-op rather than a failure.
+        const msg = String(err?.message || err);
+        if (!(msg.includes('no such column') && /DROP COLUMN/i.test(migration.sql))) {
+          throw err;
+        }
       }
+      db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(
+        migration.version,
+        migration.name
+      );
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
     }
   }
 }

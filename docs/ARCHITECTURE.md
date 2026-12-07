@@ -27,7 +27,6 @@
 
 - **OAuth (`src/server/meta/metaClient.ts`)**: Popup-based Meta Graph API `v21.0` OAuth (`/auth/meta/callback`) with HMAC-signed `state`, long-lived token exchange, `/me/accounts` discovery, permission diagnostics, AES-256-GCM encrypted token storage, and Graph API comment polling fallback (`syncPageCommentsFallback`).
 - **Webhooks (`src/server/meta/webhookHandler.ts`)**: `GET /api/webhooks/meta` verification, `POST /api/webhooks/meta` `X-Hub-Signature-256` HMAC validation, and SHA-256 `payload_hash` 24-hour replay deduplication.
-- **Sandbox Mode**: Enabled safely by default when Meta App credentials are absent or `SANDBOX_MODE="true"`, preventing accidental live Facebook publishing during testing.
 
 ## Stage 2 — Marketing Operations & Business Growth Upgrade (`src/server/ai/stage2/`, `src/server/jobs/workflowEngine.ts`)
 

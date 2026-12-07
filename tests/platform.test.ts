@@ -11,7 +11,6 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-test-'));
 process.env.DB_PATH = path.join(tempDir, 'test.db');
 process.env.META_APP_SECRET = 'test_meta_app_secret_123';
 process.env.META_WEBHOOK_VERIFY_TOKEN = 'test_verify_token_123';
-process.env.SANDBOX_MODE = 'true';
 
 import { initDatabase, getDb, closeDatabase } from '../src/server/db/database.ts';
 import {
@@ -29,8 +28,8 @@ import {
 import { setAIProvider, AIProvider, AIRequestOptions } from '../src/server/ai/geminiClient.ts';
 import { aiOrchestrator } from '../src/server/ai/orchestrator.ts';
 import { bootstrapFirstAdmin, assertPageInWorkspace } from '../src/server/middleware/auth.ts';
-import { provisionSandboxWorkspaceData } from '../src/server/db/workspaceSeeder.ts';
-import { publishPostToMetaOrSandbox, signOAuthState, verifyOAuthState } from '../src/server/meta/metaClient.ts';
+import { provisionWorkspacePages } from '../src/server/db/workspaceSeeder.ts';
+import { publishPostToMeta, signOAuthState, verifyOAuthState } from '../src/server/meta/metaClient.ts';
 import { enqueueJob, claimNextJob, failJob } from '../src/server/jobs/jobQueue.ts';
 import { runWorkerTick } from '../src/server/jobs/worker.ts';
 import { createApiRouter } from '../src/server/routes/api.ts';
@@ -234,10 +233,14 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
     password: 'OwnerPassword123!',
     workspaceName: 'Meridian HQ',
   });
-  const seed = provisionSandboxWorkspaceData(boot.workspace.id, boot.user.id);
+  const seed = provisionWorkspacePages(boot.workspace.id, boot.user.id);
   assert.equal(seed.pagesCreated, 2);
 
   const db = getDb();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ id: 'live_post_123' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  ) as any;
   const pages = db.prepare('SELECT * FROM facebook_pages WHERE workspace_id = ?').all(boot.workspace.id) as Array<any>;
   const autoPage = pages.find((p) => p.auto_publish_enabled === 1);
   const manualPage = pages.find((p) => p.auto_publish_enabled === 0);
@@ -271,13 +274,13 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
   assert.equal(sensitivePkg.policy.riskClassification, 'HIGH');
 
   // Publishing idempotency test
-  const pub1 = await publishPostToMetaOrSandbox({
+  const pub1 = await publishPostToMeta({
     workspaceId: boot.workspace.id,
     pageId: autoPage.id,
     contentId: trustedPkg.content.id,
   });
   assert.equal(pub1.alreadyPublished, false);
-  const pub2 = await publishPostToMetaOrSandbox({
+  const pub2 = await publishPostToMeta({
     workspaceId: boot.workspace.id,
     pageId: autoPage.id,
     contentId: trustedPkg.content.id,
@@ -293,7 +296,7 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
     'cmt_1', boot.workspace.id, autoPage.id, convId, 'mc_1', 'Maya Lin', 'How much does it cost?'
   );
   const reply1 = await aiOrchestrator.processIncomingComment(boot.workspace.id, autoPage.id, 'cmt_1');
-  assert.equal(reply1.status, 'SANDBOX_REPLIED');
+  assert.equal(reply1.status, 'REPLIED');
 
   const replyDup = await aiOrchestrator.processIncomingComment(boot.workspace.id, autoPage.id, 'cmt_1');
   assert.equal((replyDup as any).skipped, true);
@@ -374,7 +377,7 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
     pageId: fmPage.id,
     customBrief: 'fresh valid post for media/freshness test',
   });
-  const okResult = await publishPostToMetaOrSandbox({
+  const okResult = await publishPostToMeta({
     workspaceId: fmPage.workspace_id,
     pageId: fmPage.id,
     contentId: okPkg.content.id,
@@ -399,7 +402,7 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
   );
   await assert.rejects(
     () =>
-      publishPostToMetaOrSandbox({
+      publishPostToMeta({
         workspaceId: fmPage.workspace_id,
         pageId: fmPage.id,
         contentId: dupPkg.content.id,
@@ -429,13 +432,14 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
   );
   await assert.rejects(
     () =>
-      publishPostToMetaOrSandbox({
+      publishPostToMeta({
         workspaceId: fmPage.workspace_id,
         pageId: fmPage.id,
         contentId: mediaPkg.content.id,
       }),
     /missing or invalid/
   );
+  globalThis.fetch = realFetch;
 });
 
 test('5. HTTP API Integration & RBAC Enforcement', async () => {

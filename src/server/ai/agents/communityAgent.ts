@@ -1,5 +1,6 @@
 import { Type } from '@google/genai';
 import { getDb } from '../../db/database.ts';
+import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { getAIProvider } from '../geminiClient.ts';
 import { generateId, wrapUntrustedData } from '../../security/crypto.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
@@ -186,6 +187,8 @@ Classify this comment and draft a safe reply if appropriate.`,
     comment.id
   );
 
+  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
+
   db.prepare(
     `UPDATE conversations
      SET context_summary = ?, topic_tag = ?,
@@ -201,6 +204,8 @@ Classify this comment and draft a safe reply if appropriate.`,
     escalationReason,
     conversation.id
   );
+
+  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'conversations', recordId: conversation.id, operation: 'UPDATE' });
 
   // Extract lead if buying intent detected and lead capture enabled
   const controls = db
@@ -224,6 +229,7 @@ Classify this comment and draft a safe reply if appropriate.`,
   // Decide whether to post autonomous reply
   if (mustEscalate) {
     db.prepare("UPDATE comments SET reply_status = 'ESCALATED' WHERE id = ?").run(comment.id);
+    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
     return {
       status: 'ESCALATED',
       escalationCategory: escalationReason,
@@ -234,6 +240,7 @@ Classify this comment and draft a safe reply if appropriate.`,
 
   if (analysis.isSpam || !analysis.needsReply) {
     db.prepare("UPDATE comments SET reply_status = 'IGNORED' WHERE id = ?").run(comment.id);
+    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
     return { status: 'IGNORED', analysis };
   }
 
@@ -255,6 +262,7 @@ Classify this comment and draft a safe reply if appropriate.`,
 
   if (!canAutoReply) {
     db.prepare("UPDATE comments SET reply_status = 'PENDING' WHERE id = ?").run(comment.id);
+    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
     return {
       status: 'QUEUED_FOR_MANUAL_REVIEW',
       suggestedReply: analysis.suggestedReply,
@@ -263,10 +271,9 @@ Classify this comment and draft a safe reply if appropriate.`,
     };
   }
 
-  // Record autonomous reply (caller/meta service dispatches to Graph API or Sandbox)
+  // Record autonomous reply (dispatched to Graph API by meta service)
   const replyId = generateId('rep');
   const idempotencyKey = `reply_${comment.id}`;
-  const isSandbox = Boolean(page.is_sandbox);
 
   db.prepare(
     `INSERT INTO ai_replies (
@@ -280,15 +287,16 @@ Classify this comment and draft a safe reply if appropriate.`,
     comment.id,
     conversation.id,
     analysis.suggestedReply,
-    isSandbox ? `sandbox_rep_${replyId}` : null,
+    null,
     idempotencyKey,
-    isSandbox ? 'SANDBOX_SENT' : 'SENT'
+    'SENT'
   );
 
   db.prepare("UPDATE comments SET reply_status = 'REPLIED' WHERE id = ?").run(comment.id);
+  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
 
   return {
-    status: isSandbox ? 'SANDBOX_REPLIED' : 'REPLIED',
+    status: 'REPLIED',
     replyId,
     replyText: analysis.suggestedReply,
     analysis,

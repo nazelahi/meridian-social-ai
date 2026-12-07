@@ -91,7 +91,7 @@ export const CommunityInboxView: React.FC<{
     try {
       const res = await api.post<any>('/api/community/sync-fallback', { pageId: simPageId });
       setFeedback(
-        `Graph API polling fallback completed (${res.mode || 'SANDBOX'}): ${res.importedCount ?? 0} new comment(s) synced.`
+        `Graph API polling fallback completed (${res.mode || 'LIVE_META'}): ${res.importedCount ?? 0} new comment(s) synced.`
       );
       await load();
     } catch (err: any) {

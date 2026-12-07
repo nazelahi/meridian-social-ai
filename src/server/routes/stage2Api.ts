@@ -631,7 +631,7 @@ export function createStage2Router() {
     const db = getDb();
     const rows = db
       .prepare(
-        `SELECT fp.id, fp.page_name, fp.category, fp.followers_count, fp.health_score, fp.is_sandbox,
+        `SELECT fp.id, fp.page_name, fp.category, fp.followers_count, fp.health_score,
                 COALESCE(SUM(pa.reach), 0) as total_reach,
                 COALESCE(SUM(pa.engagement), 0) as total_engagement,
                 COALESCE(SUM(pa.link_clicks), 0) as total_clicks,

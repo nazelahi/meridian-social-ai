@@ -310,7 +310,6 @@ export interface MetaConnectionDTO {
   tokenType: string;
   tokenExpiresAt: string | null;
   status: string;
-  isSandbox: boolean;
   grantedScopes: string[];
   declinedScopes: string[];
   lastCheckedAt: string | null;
@@ -326,7 +325,6 @@ export interface MetaConnectionDTO {
     followersCount: number;
     connectionStatus: string;
     isEnabled: boolean;
-    isSandbox: boolean;
     lastSyncedAt: string | null;
     missingScopes: string[];
   }>;

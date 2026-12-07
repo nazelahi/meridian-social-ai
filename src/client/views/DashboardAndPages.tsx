@@ -29,7 +29,6 @@ export interface PageSummary {
   followers_count: number;
   connection_status: string;
   health_score: number;
-  is_sandbox: number;
   is_enabled?: number;
   auto_publish_enabled: number;
   auto_reply_enabled: number;
@@ -88,19 +87,6 @@ export const DashboardView: React.FC<{
   useEffect(() => {
     void load();
   }, []);
-
-  const handleLoadSandbox = async () => {
-    setSeeding(true);
-    try {
-      await api.post('/api/workspace/sandbox-seed');
-      await onRefreshPages();
-      await load();
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setSeeding(false);
-    }
-  };
 
   if (loading) {
     return (
@@ -248,16 +234,6 @@ export const DashboardView: React.FC<{
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {pages.length === 0 && (
-            <button
-              type="button"
-              onClick={handleLoadSandbox}
-              disabled={seeding}
-              className="btn-accent-subtle px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
-            >
-              {seeding ? 'Provisioning Sandbox...' : 'Load Sandbox Pages for Testing'}
-            </button>
-          )}
           <button
             type="button"
             onClick={load}
@@ -280,7 +256,7 @@ export const DashboardView: React.FC<{
           <div>
             <h2 className="text-base font-semibold text-[var(--text-primary)]">No Facebook Pages Connected Yet</h2>
             <p className="text-sm text-[var(--text-secondary)] mt-1">
-              Connect live Facebook Pages via official Meta OAuth in Integration Center, or provision isolated Sandbox Pages to test research, content generation, and replies safely.
+              Connect live Facebook Pages via official Meta OAuth in Integration Center to begin research, content generation, and publishing.
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -290,14 +266,6 @@ export const DashboardView: React.FC<{
               className="btn-primary px-4 py-2 rounded-lg text-xs cursor-pointer"
             >
               Connect Meta OAuth
-            </button>
-            <button
-              type="button"
-              onClick={handleLoadSandbox}
-              disabled={seeding}
-              className="btn-secondary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
-            >
-              {seeding ? 'Setting up...' : 'Use Sandbox Pages'}
             </button>
           </div>
         </div>
@@ -622,14 +590,6 @@ export const PagesView: React.FC<{
     }
   };
 
-  const handleAddSandboxPage = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await api.post('/api/pages/sandbox', newPage);
-    setNewPage({ pageName: '', category: 'Technology & Media', niche: '', brandVoice: '' });
-    setShowAddModal(false);
-    await onRefreshPages();
-  };
-
   const handleDisconnect = async (id: string) => {
     await api.del(`/api/pages/${id}`);
     await onRefreshPages();
@@ -655,54 +615,9 @@ export const PagesView: React.FC<{
               <span>Connect with Facebook</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setShowAddModal(!showAddModal)}
-            className="btn-primary inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Sandbox Page</span>
-          </button>
         </div>
       </div>
 
-      {showAddModal && (
-        <form onSubmit={handleAddSandboxPage} className="surface-elevated rounded-2xl p-6 grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
-          <div>
-            <label className="block text-xs text-[var(--text-secondary)] mb-1">Page Name</label>
-            <input
-              required
-              value={newPage.pageName}
-              onChange={(e) => setNewPage({ ...newPage, pageName: e.target.value })}
-              placeholder="Northstar Robotics Brief"
-              className="app-input w-full px-3 py-2 rounded-lg text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-[var(--text-secondary)] mb-1">Category</label>
-            <input
-              value={newPage.category}
-              onChange={(e) => setNewPage({ ...newPage, category: e.target.value })}
-              className="app-input w-full px-3 py-2 rounded-lg text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-[var(--text-secondary)] mb-1">Niche</label>
-            <input
-              value={newPage.niche}
-              onChange={(e) => setNewPage({ ...newPage, niche: e.target.value })}
-              placeholder="Industrial automation & AI"
-              className="app-input w-full px-3 py-2 rounded-lg text-sm"
-            />
-          </div>
-          <button
-            type="submit"
-            className="btn-primary px-4 py-2 rounded-lg text-xs cursor-pointer"
-          >
-            Create Isolated Page
-          </button>
-        </form>
-      )}
 
       {pages.length > 0 && (() => {
         const scopedPages =
@@ -827,7 +742,7 @@ export const PagesView: React.FC<{
                   <div className="min-w-0">
                     <h3 className="text-base font-semibold text-[var(--text-primary)] truncate">{pg.page_name}</h3>
                     <div className="text-xs text-[var(--text-muted)] mt-1">
-                      {pg.category} · {pg.is_sandbox ? 'Sandbox Mode' : 'Live Meta'} ·{' '}
+                      {pg.category} · Live Meta ·{' '}
                       <span className="tabular-nums">{pg.followers_count.toLocaleString()} followers</span>
                     </div>
                   </div>

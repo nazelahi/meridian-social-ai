@@ -14,14 +14,13 @@ process.env.APP_URL = 'https://ais-dev-example.run.app';
 process.env.META_APP_ID = '111222333444555';
 process.env.META_APP_SECRET = 'mock_meta_app_secret_should_never_leak';
 process.env.META_REDIRECT_URI = 'https://ais-dev-example.run.app/auth/meta/callback';
-process.env.SANDBOX_MODE = 'false';
 
 import { initDatabase, getDb, closeDatabase } from '../src/server/db/database.ts';
 import { bootstrapFirstAdmin } from '../src/server/middleware/auth.ts';
 import { decryptSecret, hashPassword, signSessionToken, generateId } from '../src/server/security/crypto.ts';
 import { createApiRouter } from '../src/server/routes/api.ts';
 import { registerMetaCallbackRoutes } from '../server.ts';
-import { publishPostToMetaOrSandbox, MetaOAuthError } from '../src/server/meta/metaClient.ts';
+import { publishPostToMeta, MetaOAuthError } from '../src/server/meta/metaClient.ts';
 
 initDatabase();
 
@@ -471,7 +470,7 @@ test('Meta OAuth End-to-End Flow, Security, Multi-Page Selection, Reconnect, Iso
 
     await assert.rejects(
       () =>
-        publishPostToMetaOrSandbox({
+        publishPostToMeta({
           workspaceId: owner.workspace.id,
           pageId: alphaPageId,
           contentId: draftId,

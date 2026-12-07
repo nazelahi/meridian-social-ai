@@ -1346,7 +1346,6 @@ export const SettingsView: React.FC<{
     name: workspace?.name || '',
     timezone: workspace?.timezone || 'America/Los_Angeles',
     geminiModel: workspace?.geminiModel || 'gemini-4-hydrogen',
-    sandboxMode: Boolean(workspace?.sandboxMode),
   });
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -1403,7 +1402,7 @@ export const SettingsView: React.FC<{
         <div>
           <h1 className="text-2xl font-semibold text-[var(--text-primary)]">Workspace Settings &amp; Governance</h1>
           <p className="text-sm text-[var(--text-muted)] mt-0.5">
-            Model routing, AI token budgets, sandbox safety mode, database backup, and security audit logs.
+            Model routing, AI token budgets, database backup, and security audit logs.
           </p>
         </div>
         <a
@@ -1476,15 +1475,6 @@ export const SettingsView: React.FC<{
           </select>
         </div>
         <div className="flex items-center justify-between gap-3">
-          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={wsForm.sandboxMode}
-              onChange={(e) => setWsForm({ ...wsForm, sandboxMode: e.target.checked })}
-              className="accent-[#45D9E0]"
-            />
-            <span>Sandbox Mode</span>
-          </label>
           <button
             type="submit"
             className="btn-primary px-4 py-2 rounded-lg text-xs cursor-pointer"

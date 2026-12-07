@@ -11,12 +11,11 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-stage2-test-'));
 process.env.DB_PATH = path.join(tempDir, 'stage2-test.db');
 process.env.META_APP_SECRET = 'stage2_meta_secret_123';
 process.env.META_WEBHOOK_VERIFY_TOKEN = 'stage2_verify_token';
-process.env.SANDBOX_MODE = 'true';
 
 import { initDatabase, getDb, closeDatabase } from '../src/server/db/database.ts';
 import { setAIProvider, AIProvider, AIRequestOptions, GeminiAIProvider } from '../src/server/ai/geminiClient.ts';
 import { bootstrapFirstAdmin } from '../src/server/middleware/auth.ts';
-import { provisionSandboxWorkspaceData } from '../src/server/db/workspaceSeeder.ts';
+import { provisionWorkspacePages } from '../src/server/db/workspaceSeeder.ts';
 import {
   createPageKnowledgeItem,
   ingestKnowledgeDocumentText,
@@ -325,7 +324,7 @@ test('Stage 2.2: Page-isolated Knowledge Center & Missing-Fact Escalation', asyn
     password: 'StrongPassword123!',
     workspaceName: 'Stage2 Ops',
   });
-  provisionSandboxWorkspaceData(boot.workspace.id, boot.user.id);
+  provisionWorkspacePages(boot.workspace.id, boot.user.id);
 
   const db = getDb();
   const pages = db.prepare('SELECT * FROM facebook_pages WHERE workspace_id = ?').all(boot.workspace.id) as Array<any>;
@@ -441,7 +440,7 @@ test('Stage 2.4: Proactive Alerts, Audience Questions, Opportunities, Lead Attri
   db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHED' WHERE id = 'cnt_orig'").run();
   db.prepare(
     `INSERT INTO published_posts (id, workspace_id, page_id, content_id, publish_mode, idempotency_key, status, published_at)
-     VALUES ('pub_attr_1', ?, ?, 'cnt_orig', 'SANDBOX', 'idem_pub_attr_1', 'PUBLISHED', datetime('now'))`
+     VALUES ('pub_attr_1', ?, ?, 'cnt_orig', 'LIVE_META', 'idem_pub_attr_1', 'PUBLISHED', datetime('now'))`
   ).run(ws.id, page.id);
   db.prepare(
     `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name)

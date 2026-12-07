@@ -16,7 +16,7 @@ export const EngagementChart: React.FC<{ data: SeriesPoint[]; height?: number }>
   if (!data || data.length === 0) {
     return (
       <div className="h-[220px] flex items-center justify-center text-sm text-[var(--text-muted)] border border-dashed border-[var(--border-default)] rounded-xl bg-[var(--bg-inset)] px-4 text-center">
-        No analytics time-series available yet. Sync Meta Insights or enable Sandbox data.
+        No analytics time-series available yet. Sync Meta Insights to populate this chart.
       </div>
     );
   }

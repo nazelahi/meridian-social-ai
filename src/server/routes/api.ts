@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDb, backupDatabase } from '../db/database.ts';
+import { queueLocalChange } from '../db/supabaseSync.ts';
 import {
   assertPageInWorkspace,
   AuthedRequest,
@@ -12,7 +13,6 @@ import {
   requireRole,
 } from '../middleware/auth.ts';
 import { logAuditEvent, parseJsonSafe } from '../middleware/security.ts';
-import { provisionSandboxWorkspaceData } from '../db/workspaceSeeder.ts';
 import { aiOrchestrator } from '../ai/orchestrator.ts';
 import { countWords } from '../ai/agents/contentAgent.ts';
 import {
@@ -26,7 +26,7 @@ import {
   getMetaConfigStatus,
   listWorkspaceMetaConnections,
   MetaOAuthError,
-  publishPostToMetaOrSandbox,
+  publishPostToMeta,
   refreshLivePageMetadataAndPermissions,
   syncLivePageInsights,
 } from '../meta/metaClient.ts';
@@ -112,7 +112,7 @@ export function createApiRouter() {
       .prepare('SELECT id, email, full_name as fullName, avatar_url as avatarUrl FROM users WHERE id = ?')
       .get(req.auth!.userId);
     const workspace = db
-      .prepare('SELECT id, name, slug, timezone, sandbox_mode as sandboxMode, gemini_model as geminiModel, external_image_provider_url as externalImageProviderUrl FROM workspaces WHERE id = ?')
+      .prepare('SELECT id, name, slug, timezone, gemini_model as geminiModel, external_image_provider_url as externalImageProviderUrl FROM workspaces WHERE id = ?')
       .get(req.auth!.workspaceId);
     const controls = db
       .prepare('SELECT * FROM system_controls WHERE workspace_id = ?')
@@ -124,23 +124,6 @@ export function createApiRouter() {
       controls,
       aiStatus,
     });
-  });
-
-  router.post('/workspace/sandbox-seed', requireRole('admin'), (req: AuthedRequest, res) => {
-    try {
-      const out = provisionSandboxWorkspaceData(req.auth!.workspaceId, req.auth!.userId);
-      logAuditEvent({
-        workspaceId: req.auth!.workspaceId,
-        actorUserId: req.auth!.userId,
-        action: 'SANDBOX_PAGES_PROVISIONED',
-        resourceType: 'workspace',
-        resourceId: req.auth!.workspaceId,
-        details: out,
-      });
-      res.json(out);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to provision sandbox pages' });
-    }
   });
 
   // ---- DASHBOARD OVERVIEW ----
@@ -311,7 +294,7 @@ export function createApiRouter() {
       .prepare(
         `SELECT fp.id, fp.workspace_id, fp.connection_id, fp.owner_user_id, fp.meta_page_id,
                 fp.page_name, fp.category, fp.description, fp.picture_url, fp.followers_count,
-                fp.granted_tasks_json, fp.connection_status, fp.health_score, fp.is_sandbox,
+                fp.granted_tasks_json, fp.connection_status, fp.health_score,
                 fp.is_enabled, fp.auto_publish_enabled, fp.auto_reply_enabled,
                 fp.research_enabled, fp.lead_capture_enabled, fp.emergency_paused,
                 fp.last_error, fp.last_synced_at, fp.created_at, fp.updated_at,
@@ -323,86 +306,6 @@ export function createApiRouter() {
       )
       .all(req.auth!.workspaceId);
     res.json({ pages });
-  });
-
-  router.post('/pages/sandbox', requireRole('editor'), (req: AuthedRequest, res) => {
-    try {
-      const { pageName, category, description, niche, brandVoice, followersCount } = req.body ?? {};
-      if (!pageName || String(pageName).trim().length < 2) {
-        res.status(400).json({ error: 'Page name is required' });
-        return;
-      }
-      const db = getDb();
-      const pageId = generateId('fbpg');
-      const metaPageId = `sandbox_${Date.now()}`;
-
-      db.exec('BEGIN;');
-      try {
-        db.prepare(
-          `INSERT INTO facebook_pages (
-            id, workspace_id, meta_page_id, page_name, category, description,
-            followers_count, encrypted_page_token, connection_status, health_score, is_sandbox, last_synced_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SANDBOX', 100, 1, datetime('now'))`
-        ).run(
-          pageId,
-          req.auth!.workspaceId,
-          metaPageId,
-          String(pageName).trim(),
-          String(category || 'Business & Brand').trim(),
-          String(description || '').trim(),
-          Number(followersCount || 1200),
-          encryptSecret(`sandbox_tok_${metaPageId}`)
-        );
-
-        db.prepare(
-          `INSERT INTO page_intelligence_profiles (id, workspace_id, page_id, niche, brand_voice)
-           VALUES (?, ?, ?, ?, ?)`
-        ).run(
-          generateId('prof'),
-          req.auth!.workspaceId,
-          pageId,
-          String(niche || category || 'General'),
-          String(brandVoice || 'Helpful, credible, engaging')
-        );
-
-        db.prepare('INSERT INTO page_brand_settings (id, page_id) VALUES (?, ?)').run(generateId('brd'), pageId);
-        db.prepare('INSERT INTO publishing_schedules (id, workspace_id, page_id) VALUES (?, ?, ?)').run(
-          generateId('sch'),
-          req.auth!.workspaceId,
-          pageId
-        );
-        for (const spec of META_PERMISSION_SPECS) {
-          db.prepare(
-            `INSERT INTO page_permissions (id, page_id, scope, status, requires_app_review, requires_business_verification)
-             VALUES (?, ?, ?, ?, ?, ?)`
-          ).run(
-            generateId('perm'),
-            pageId,
-            spec.scope,
-            spec.scope === 'leads_retrieval' ? 'REQUIRES_APP_REVIEW' : 'GRANTED',
-            spec.requiresAppReview ? 1 : 0,
-            spec.requiresBusinessVerification ? 1 : 0
-          );
-        }
-        db.exec('COMMIT;');
-      } catch (err) {
-        db.exec('ROLLBACK;');
-        throw err;
-      }
-
-      logAuditEvent({
-        workspaceId: req.auth!.workspaceId,
-        actorUserId: req.auth!.userId,
-        pageId,
-        action: 'SANDBOX_PAGE_ADDED',
-        resourceType: 'facebook_page',
-        resourceId: pageId,
-      });
-
-      res.status(201).json({ id: pageId, pageName });
-    } catch (err: any) {
-      res.status(400).json({ error: err.message });
-    }
   });
 
   router.get('/pages/:pageId', (req: AuthedRequest, res) => {
@@ -814,7 +717,7 @@ export function createApiRouter() {
     const status = req.query.status ? String(req.query.status) : null;
 
     let sql = `
-      SELECT gc.*, fp.page_name, fp.is_sandbox,
+      SELECT gc.*, fp.page_name,
              cfi.max_similarity_score, cfi.freshness_warning,
              (SELECT gm.media_url FROM generated_media gm WHERE gm.content_id = gc.id AND gm.is_selected = 1 ORDER BY gm.created_at DESC LIMIT 1) as media_url,
              (SELECT gm.aspect_ratio FROM generated_media gm WHERE gm.content_id = gc.id AND gm.is_selected = 1 ORDER BY gm.created_at DESC LIMIT 1) as media_aspect_ratio,
@@ -924,6 +827,8 @@ export function createApiRouter() {
         content.id,
         req.auth!.workspaceId
       );
+
+      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
 
       db.prepare(
         `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
@@ -1066,6 +971,8 @@ export function createApiRouter() {
        WHERE id = ?`
     ).run(nextStatus, scheduledFor || null, content.id);
 
+    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
+
     db.prepare(
       `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
        VALUES (?, ?, ?, ?, 'APPROVED', ?)`
@@ -1104,6 +1011,7 @@ export function createApiRouter() {
     db.prepare("UPDATE generated_content SET lifecycle_status = 'REJECTED', updated_at = datetime('now') WHERE id = ?").run(
       content.id
     );
+    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
     db.prepare(
       `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
        VALUES (?, ?, ?, ?, 'REJECTED', ?)`
@@ -1125,6 +1033,7 @@ export function createApiRouter() {
     db.prepare(
       "UPDATE generated_content SET lifecycle_status = 'CANCELLED', updated_at = datetime('now') WHERE id = ? AND workspace_id = ?"
     ).run(String(req.params.contentId), req.auth!.workspaceId);
+    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: String(req.params.contentId), operation: 'UPDATE' });
     res.json({ status: 'CANCELLED' });
   });
 
@@ -1147,6 +1056,7 @@ export function createApiRouter() {
        SET lifecycle_status = 'SCHEDULED', scheduled_for = ?, updated_at = datetime('now')
        WHERE id = ?`
     ).run(String(scheduledFor), content.id);
+    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
     res.json({ status: 'SCHEDULED', scheduledFor });
   });
 
@@ -1162,8 +1072,9 @@ export function createApiRouter() {
       }
       if (content.lifecycle_status === 'DRAFT' || content.lifecycle_status === 'REVIEW') {
         db.prepare("UPDATE generated_content SET lifecycle_status = 'APPROVED' WHERE id = ?").run(content.id);
+        queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
       }
-      const result = await publishPostToMetaOrSandbox({
+      const result = await publishPostToMeta({
         workspaceId: req.auth!.workspaceId,
         pageId: content.page_id,
         contentId: content.id,
@@ -1253,6 +1164,8 @@ export function createApiRouter() {
         .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
         .get(page.id, metaThreadId) as { id: string };
 
+      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'conversations', recordId: conv.id, operation: 'INSERT' });
+
       const commentId = generateId('cmt');
       const metaCommentId = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
@@ -1268,6 +1181,8 @@ export function createApiRouter() {
         String(authorName || 'Alex Rivera'),
         String(message).trim()
       );
+
+      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'comments', recordId: commentId, operation: 'INSERT' });
 
       const result = await aiOrchestrator.processIncomingComment(
         req.auth!.workspaceId,
@@ -1324,13 +1239,15 @@ export function createApiRouter() {
         String(replyText).trim(),
         dispatch.metaReplyId,
         `manual_reply_${comment.id}`,
-        dispatch.mode === 'SANDBOX' ? 'SANDBOX_SENT' : 'SENT'
+        'SENT'
       );
 
       db.prepare("UPDATE comments SET reply_status = 'REPLIED' WHERE id = ?").run(comment.id);
+      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
       db.prepare("UPDATE conversations SET status = 'RESOLVED', last_message_at = datetime('now') WHERE id = ?").run(
         comment.conversation_id
       );
+      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'conversations', recordId: comment.conversation_id, operation: 'UPDATE' });
 
       recordLearningFeedback({
         workspaceId: req.auth!.workspaceId,
@@ -1355,6 +1272,7 @@ export function createApiRouter() {
       String(req.params.conversationId),
       req.auth!.workspaceId
     );
+    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'conversations', recordId: String(req.params.conversationId), operation: 'UPDATE' });
     res.json({ resolved: true });
   });
 
@@ -1907,7 +1825,7 @@ export function createApiRouter() {
   router.patch('/settings/workspace', requireRole('admin'), (req: AuthedRequest, res) => {
     try {
       const db = getDb();
-      const { name, timezone, sandboxMode, geminiModel, externalImageProviderUrl } = req.body ?? {};
+      const { name, timezone, geminiModel, externalImageProviderUrl } = req.body ?? {};
       if (externalImageProviderUrl) {
         validateExternalUrl(String(externalImageProviderUrl));
       }
@@ -1916,7 +1834,6 @@ export function createApiRouter() {
         `UPDATE workspaces SET
           name = COALESCE(?, name),
           timezone = COALESCE(?, timezone),
-          sandbox_mode = COALESCE(?, sandbox_mode),
           gemini_model = COALESCE(?, gemini_model),
           external_image_provider_url = COALESCE(?, external_image_provider_url),
           updated_at = datetime('now')
@@ -1924,7 +1841,6 @@ export function createApiRouter() {
       ).run(
         name ?? null,
         timezone ?? null,
-        sandboxMode === undefined ? null : sandboxMode ? 1 : 0,
         validatedModel,
         externalImageProviderUrl ?? null,
         req.auth!.workspaceId

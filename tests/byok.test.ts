@@ -10,13 +10,12 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-byok-test-'));
 process.env.DB_PATH = path.join(tempDir, 'byok-test.db');
 process.env.TOKEN_ENCRYPTION_KEY = 'byok_test_encryption_key_outside_db_32bytes';
 process.env.SESSION_SECRET = 'byok_test_session_secret_32bytes';
-process.env.SANDBOX_MODE = 'true';
 // Intentionally set a decoy platform key to verify BYOK NEVER falls back to process.env.GEMINI_API_KEY
 process.env.GEMINI_API_KEY = 'AIzaDecoyPlatformKeyShouldNeverBeUsed99999';
 
 import { initDatabase, getDb, closeDatabase } from '../src/server/db/database.ts';
 import { bootstrapFirstAdmin, loginWithCredentials } from '../src/server/middleware/auth.ts';
-import { provisionSandboxWorkspaceData } from '../src/server/db/workspaceSeeder.ts';
+import { provisionWorkspacePages } from '../src/server/db/workspaceSeeder.ts';
 import { createApiRouter } from '../src/server/routes/api.ts';
 import { GeminiAIProvider, setAIProvider } from '../src/server/ai/geminiClient.ts';
 import {
@@ -177,7 +176,7 @@ test('BYOK Gemini API key security, isolation, precedence, error handling, and e
     password: 'StrongPassword123!',
     workspaceName: 'BYOK Agency Workspace',
   });
-  provisionSandboxWorkspaceData(adminAuth.workspace.id, adminAuth.user.id);
+  provisionWorkspacePages(adminAuth.workspace.id, adminAuth.user.id);
   const seededPageIds = (
     getDb()
       .prepare('SELECT id FROM facebook_pages WHERE workspace_id = ? ORDER BY rowid ASC')

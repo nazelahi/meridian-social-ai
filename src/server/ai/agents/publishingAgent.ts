@@ -1,4 +1,5 @@
 import { getDb } from '../../db/database.ts';
+import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
 import { PostLifecycleStatus } from '../../../shared/types.ts';
 
@@ -82,7 +83,7 @@ export function evaluatePublishingPolicy(params: {
   if (!page.auto_publish_enabled) {
     reasons.push('Page automatic publishing is disabled (approval required).');
   }
-  if (page.is_sandbox === 0 && permissions && permissions.status !== 'GRANTED') {
+  if (permissions && permissions.status !== 'GRANTED') {
     reasons.push(`Meta permission pages_manage_posts is ${permissions.status}.`);
   }
 
@@ -159,6 +160,8 @@ export function evaluatePublishingPolicy(params: {
     params.contentId,
     params.workspaceId
   );
+
+  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: params.contentId, operation: 'UPDATE' });
 
   return {
     requiresApproval,

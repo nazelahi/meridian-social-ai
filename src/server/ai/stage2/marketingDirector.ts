@@ -34,7 +34,7 @@ function buildWorkspaceSnapshot(workspaceId: string, scopePageId?: string | null
   const db = getDb();
   const pages = db
     .prepare(
-      `SELECT fp.id, fp.page_name, fp.category, fp.followers_count, fp.connection_status, fp.health_score, fp.is_sandbox,
+      `SELECT fp.id, fp.page_name, fp.category, fp.followers_count, fp.connection_status, fp.health_score,
               COALESCE((SELECT SUM(pa.reach) FROM page_analytics pa WHERE pa.page_id = fp.id), 0) as total_reach,
               COALESCE((SELECT SUM(pa.engagement) FROM page_analytics pa WHERE pa.page_id = fp.id), 0) as total_engagement,
               COALESCE((SELECT COUNT(*) FROM generated_content gc WHERE gc.page_id = fp.id AND gc.lifecycle_status = 'PUBLISHED'), 0) as published_count,
@@ -325,7 +325,7 @@ export async function executeDirectorAction(params: {
     const first = db
       .prepare('SELECT id FROM facebook_pages WHERE workspace_id = ? LIMIT 1')
       .get(params.workspaceId) as { id: string } | undefined;
-    if (!first) throw new Error('No connected or sandbox Facebook Pages in workspace');
+    if (!first) throw new Error('No connected Facebook Pages in workspace');
     targetPageId = first.id;
   }
 

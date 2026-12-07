@@ -2,7 +2,7 @@ import { getDb } from './database.ts';
 import { encryptSecret, generateId } from '../security/crypto.ts';
 import { META_PERMISSION_SPECS } from '../../shared/types.ts';
 
-export function provisionSandboxWorkspaceData(workspaceId: string, userId: string): {
+export function provisionWorkspacePages(workspaceId: string, userId: string): {
   pagesCreated: number;
 } {
   const db = getDb();
@@ -21,21 +21,21 @@ export function provisionSandboxWorkspaceData(workspaceId: string, userId: strin
   db.exec('BEGIN;');
   try {
     db.prepare(
-      `INSERT INTO facebook_connections (id, workspace_id, user_id, meta_user_id, meta_user_name, encrypted_user_token, token_type, token_expires_at, status, is_sandbox, last_checked_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'long_lived', datetime('now', '+55 days'), 'SANDBOX', 1, datetime('now'))`
+      `INSERT INTO facebook_connections (id, workspace_id, user_id, meta_user_id, meta_user_name, encrypted_user_token, token_type, token_expires_at, status, last_checked_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'long_lived', datetime('now', '+55 days'), 'ACTIVE', datetime('now'))`
     ).run(
       connectionId,
       workspaceId,
       userId,
-      'sandbox_user_1001',
-      'Sandbox Meta Operator',
-      encryptSecret('sandbox_user_token_placeholder')
+      'meta_user_1001',
+      'Meta Operator',
+      encryptSecret('test_user_token_1001')
     );
 
     const pages = [
       {
         id: page1Id,
-        metaPageId: 'sandbox_page_aurora_tech',
+        metaPageId: 'page_aurora_tech',
         pageName: 'Aurora Cloud & AI Dispatch',
         category: 'Science, Technology & Engineering',
         description: 'Daily analysis of applied AI infrastructure, developer tools, and cloud engineering.',
@@ -50,7 +50,7 @@ export function provisionSandboxWorkspaceData(workspaceId: string, userId: strin
       },
       {
         id: page2Id,
-        metaPageId: 'sandbox_page_veridian_living',
+        metaPageId: 'page_veridian_living',
         pageName: 'Veridian Sustainable Homes',
         category: 'Home & Architecture',
         description: 'Modern energy-efficient home design, solar storage, and smart climate living.',
@@ -69,9 +69,9 @@ export function provisionSandboxWorkspaceData(workspaceId: string, userId: strin
       db.prepare(
         `INSERT INTO facebook_pages (
           id, workspace_id, connection_id, meta_page_id, page_name, category, description,
-          followers_count, encrypted_page_token, connection_status, health_score, is_sandbox,
+          followers_count, encrypted_page_token, connection_status, health_score,
           auto_publish_enabled, auto_reply_enabled, research_enabled, lead_capture_enabled, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SANDBOX', 96, 1, ?, 1, 1, 1, datetime('now'))`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONNECTED', 96, ?, 1, 1, 1, datetime('now'))`
       ).run(
         pg.id,
         workspaceId,
@@ -81,7 +81,7 @@ export function provisionSandboxWorkspaceData(workspaceId: string, userId: strin
         pg.category,
         pg.description,
         pg.followersCount,
-        encryptSecret(`sandbox_page_token_${pg.metaPageId}`),
+        encryptSecret(`test_page_token_${pg.metaPageId}`),
         pg.autoPublish
       );
 
@@ -130,7 +130,6 @@ export function provisionSandboxWorkspaceData(workspaceId: string, userId: strin
       ).run(generateId('sch'), workspaceId, pg.id);
     }
 
-    // Add default legitimate RSS research sources per page
     db.prepare(
       `INSERT INTO research_sources (id, workspace_id, page_id, name, source_type, url, credibility_tier)
        VALUES (?, ?, ?, 'Cloudflare Engineering Blog', 'RSS', 'https://blog.cloudflare.com/rss/', 'HIGH')`
@@ -143,47 +142,6 @@ export function provisionSandboxWorkspaceData(workspaceId: string, userId: strin
       `INSERT INTO research_sources (id, workspace_id, page_id, name, source_type, url, credibility_tier)
        VALUES (?, ?, ?, 'CleanTechnica Solar & Grid', 'RSS', 'https://cleantechnica.com/feed/', 'HIGH')`
     ).run(generateId('src'), workspaceId, page2Id);
-
-    // Seed 7 days of historical sandbox analytics for meaningful charts
-    for (let dayOffset = 6; dayOffset >= 0; dayOffset--) {
-      const dateStr = new Date(Date.now() - dayOffset * 86_400_000).toISOString().slice(0, 10);
-      db.prepare(
-        `INSERT INTO page_analytics (id, workspace_id, page_id, metric_date, reach, impressions, engagement, reactions, comments_count, shares, link_clicks, followers_total, follower_growth, source_mode)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SANDBOX')`
-      ).run(
-        generateId('ana'),
-        workspaceId,
-        page1Id,
-        dateStr,
-        6200 + (6 - dayOffset) * 410,
-        9400 + (6 - dayOffset) * 580,
-        490 + (6 - dayOffset) * 38,
-        320 + (6 - dayOffset) * 24,
-        54 + (6 - dayOffset) * 5,
-        38 + (6 - dayOffset) * 4,
-        142 + (6 - dayOffset) * 14,
-        48180 + (6 - dayOffset) * 12,
-        12
-      );
-      db.prepare(
-        `INSERT INTO page_analytics (id, workspace_id, page_id, metric_date, reach, impressions, engagement, reactions, comments_count, shares, link_clicks, followers_total, follower_growth, source_mode)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SANDBOX')`
-      ).run(
-        generateId('ana'),
-        workspaceId,
-        page2Id,
-        dateStr,
-        3900 + (6 - dayOffset) * 290,
-        5800 + (6 - dayOffset) * 420,
-        340 + (6 - dayOffset) * 27,
-        220 + (6 - dayOffset) * 16,
-        41 + (6 - dayOffset) * 4,
-        29 + (6 - dayOffset) * 3,
-        96 + (6 - dayOffset) * 10,
-        29090 + (6 - dayOffset) * 8,
-        8
-      );
-    }
 
     db.exec('COMMIT;');
     return { pagesCreated: 2 };

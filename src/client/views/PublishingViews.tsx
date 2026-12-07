@@ -179,9 +179,9 @@ export const PublishingQueueView: React.FC<{
       const body = action === 'approve' && scheduleInput[id] ? { scheduledFor: scheduleInput[id] } : undefined;
       const res = await api.post<any>(`/api/content/${id}/${action}`, body);
       if (action === 'publish-now') {
-        setFeedback(`Published in ${res.mode || 'SANDBOX'} mode (${res.metaPostId || 'confirmed'}).`);
+        setFeedback(`Published in ${res.mode || 'LIVE_META'} mode (${res.metaPostId || 'confirmed'}).`);
         void sendNotification('Post Published', {
-          body: `Published in ${res.mode || 'SANDBOX'} mode.`,
+          body: `Published in ${res.mode || 'LIVE_META'} mode.`,
         });
       } else {
         setFeedback(`Updated post lifecycle status.`);
@@ -368,7 +368,7 @@ export const PublishingQueueView: React.FC<{
                       <span aria-hidden="true"> · </span>
                       <span className="tabular-nums">{item.word_count} words</span>
                       <span aria-hidden="true"> · </span>
-                      <span>{item.is_sandbox ? 'Sandbox' : 'Live Meta'}</span>
+                      <span>Live Meta</span>
                       {item.max_similarity_score !== null && item.max_similarity_score !== undefined && (
                         <>
                           <span aria-hidden="true"> · </span>

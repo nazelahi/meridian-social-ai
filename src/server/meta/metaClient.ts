@@ -13,6 +13,7 @@ import {
   WorkspaceRole,
 } from '../../shared/types.ts';
 import { logAuditEvent, parseJsonSafe } from '../middleware/security.ts';
+import { queueLocalChange } from '../db/supabaseSync.ts';
 
 const OAUTH_STATE_TTL_SEC = 600;
 const EPHEMERAL_STATE_FALLBACK = crypto.randomBytes(32).toString('hex');
@@ -664,8 +665,8 @@ export async function completeMetaOAuthCallback(params: {
       `INSERT INTO facebook_connections (
         id, workspace_id, user_id, meta_user_id, meta_user_name,
         profile_picture_url, encrypted_user_token, token_type, token_expires_at,
-        granted_scopes_json, declined_scopes_json, status, is_sandbox, last_error, last_checked_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'long_lived', ?, ?, ?, 'ACTIVE', 0, '', datetime('now'))
+        granted_scopes_json, declined_scopes_json, status, last_error, last_checked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'long_lived', ?, ?, ?, 'ACTIVE', '', datetime('now'))
       ON CONFLICT(workspace_id, meta_user_id) DO UPDATE SET
         meta_user_name = excluded.meta_user_name,
         profile_picture_url = excluded.profile_picture_url,
@@ -674,7 +675,6 @@ export async function completeMetaOAuthCallback(params: {
         granted_scopes_json = excluded.granted_scopes_json,
         declined_scopes_json = excluded.declined_scopes_json,
         status = 'ACTIVE',
-        is_sandbox = 0,
         last_error = '',
         last_checked_at = datetime('now'),
         updated_at = datetime('now')`
@@ -766,7 +766,7 @@ export async function completeMetaOAuthCallback(params: {
           `UPDATE facebook_pages
            SET connection_id = ?, owner_user_id = ?, page_name = ?, category = ?, description = ?,
                picture_url = ?, followers_count = ?, granted_tasks_json = ?, encrypted_page_token = ?,
-               connection_status = ?, is_sandbox = 0, last_error = '', last_synced_at = datetime('now'), updated_at = datetime('now')
+               connection_status = ?, last_error = '', last_synced_at = datetime('now'), updated_at = datetime('now')
            WHERE id = ?`
         ).run(
           connRow.id,
@@ -989,7 +989,7 @@ export function connectSelectedMetaPages(params: {
           `UPDATE facebook_pages
            SET connection_id = ?, owner_user_id = ?, page_name = ?, category = ?, description = ?,
                picture_url = ?, followers_count = ?, granted_tasks_json = ?, encrypted_page_token = ?,
-               connection_status = ?, is_enabled = 1, is_sandbox = 0, last_error = '',
+               connection_status = ?, is_enabled = 1, last_error = '',
                last_synced_at = datetime('now'), updated_at = datetime('now')
            WHERE id = ? AND workspace_id = ?`
         ).run(
@@ -1011,8 +1011,8 @@ export function connectSelectedMetaPages(params: {
           `INSERT INTO facebook_pages (
             id, workspace_id, connection_id, owner_user_id, meta_page_id, page_name, category, description,
             picture_url, followers_count, granted_tasks_json, encrypted_page_token, connection_status,
-            health_score, is_sandbox, is_enabled, last_synced_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, datetime('now'))`
+            health_score, is_enabled, last_synced_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))`
         ).run(
           pageId,
           params.workspaceId,
@@ -1043,6 +1043,13 @@ export function connectSelectedMetaPages(params: {
           pageId
         );
       }
+
+      queueLocalChange({
+        workspaceId: params.workspaceId,
+        tableName: 'facebook_pages',
+        recordId: pageId,
+        operation: existingPage ? 'UPDATE' : 'INSERT',
+      });
 
       syncPagePermissionsRows(db, pageId, grantedSet);
 
@@ -1080,7 +1087,7 @@ export function listWorkspaceMetaConnections(workspaceId: string, currentUserId:
   const rows = db
     .prepare(
       `SELECT id, user_id, meta_user_id, meta_user_name, profile_picture_url, token_type,
-              token_expires_at, status, is_sandbox, granted_scopes_json, declined_scopes_json,
+              token_expires_at, status, granted_scopes_json, declined_scopes_json,
               last_checked_at, last_error
        FROM facebook_connections
        WHERE workspace_id = ?
@@ -1092,7 +1099,7 @@ export function listWorkspaceMetaConnections(workspaceId: string, currentUserId:
     const pages = db
       .prepare(
         `SELECT id, meta_page_id, page_name, category, picture_url, followers_count,
-                connection_status, is_enabled, is_sandbox, last_synced_at
+                connection_status, is_enabled, last_synced_at
          FROM facebook_pages
          WHERE workspace_id = ? AND connection_id = ?
          ORDER BY created_at ASC`
@@ -1116,7 +1123,7 @@ export function listWorkspaceMetaConnections(workspaceId: string, currentUserId:
         followersCount: Number(pg.followers_count || 0),
         connectionStatus: pg.connection_status,
         isEnabled: pg.is_enabled === undefined || pg.is_enabled === null ? true : Boolean(pg.is_enabled),
-        isSandbox: Boolean(pg.is_sandbox),
+  
         lastSyncedAt: pg.last_synced_at || null,
         missingScopes: missingPerms.map((m) => m.scope),
       };
@@ -1132,7 +1139,7 @@ export function listWorkspaceMetaConnections(workspaceId: string, currentUserId:
       tokenType: conn.token_type,
       tokenExpiresAt: conn.token_expires_at || null,
       status: conn.status,
-      isSandbox: Boolean(conn.is_sandbox),
+
       grantedScopes: parseJsonSafe<string[]>(conn.granted_scopes_json, []),
       declinedScopes: parseJsonSafe<string[]>(conn.declined_scopes_json, []),
       lastCheckedAt: conn.last_checked_at || null,
@@ -1208,11 +1215,6 @@ export async function refreshLivePageMetadataAndPermissions(params: {
     throw new MetaOAuthError('OAUTH_ERROR', 'Facebook Page not found in active workspace.', { httpStatus: 404 });
   }
 
-  if (page.is_sandbox) {
-    db.prepare("UPDATE facebook_pages SET last_synced_at = datetime('now') WHERE id = ?").run(page.id);
-    return { mode: 'SANDBOX', connectionStatus: page.connection_status, syncedAt: new Date().toISOString() };
-  }
-
   if (!page.encrypted_page_token || page.connection_status === 'DISCONNECTED') {
     throw new MetaOAuthError(
       'PAGE_ACCESS_REVOKED',
@@ -1229,6 +1231,7 @@ export async function refreshLivePageMetadataAndPermissions(params: {
       'Encrypted Page token could not be decrypted.',
       page.id
     );
+    queueLocalChange({ workspaceId: page.workspace_id, tableName: 'facebook_pages', recordId: page.id, operation: 'UPDATE' });
     throw new MetaOAuthError('TOKEN_EXPIRED', 'Stored Page token cannot be decrypted. Reconnect with Facebook.', {
       httpStatus: 401,
       recoverableAction: 'reconnect',
@@ -1264,6 +1267,7 @@ export async function refreshLivePageMetadataAndPermissions(params: {
     db.prepare(
       "UPDATE facebook_pages SET connection_status = ?, last_error = ?, updated_at = datetime('now') WHERE id = ?"
     ).run(nextStatus, classified.message, page.id);
+    queueLocalChange({ workspaceId: page.workspace_id, tableName: 'facebook_pages', recordId: page.id, operation: 'UPDATE' });
     throw classified;
   }
 
@@ -1365,7 +1369,7 @@ function assertPagePermissionAndToken(page: Record<string, any>, requiredScope?:
   }
 }
 
-export async function publishPostToMetaOrSandbox(params: {
+export async function publishPostToMeta(params: {
   workspaceId: string;
   pageId: string;
   contentId: string;
@@ -1422,7 +1426,7 @@ export async function publishPostToMetaOrSandbox(params: {
     throw new Error(`Content blocked: too similar to recent posts (${similarity}% overlap). Revise before publishing.`);
   }
 
-  // Validate selected media (if any) before any publish attempt (sandbox or live)
+  // Validate selected media (if any) before any publish attempt
   const selectedMedia = db
     .prepare('SELECT media_url FROM generated_media WHERE content_id = ? AND is_selected = 1 LIMIT 1')
     .get(content.id) as { media_url?: string } | undefined;
@@ -1449,6 +1453,7 @@ export async function publishPostToMetaOrSandbox(params: {
   db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHING', updated_at = datetime('now') WHERE id = ?").run(
     content.id
   );
+  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
 
   const hashtags = parseJsonSafe<string[]>(content.hashtags_json, []);
   const fullMessage = [
@@ -1462,51 +1467,7 @@ export async function publishPostToMetaOrSandbox(params: {
     .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
     .join('\n');
 
-  const workspace = db.prepare('SELECT sandbox_mode FROM workspaces WHERE id = ?').get(params.workspaceId) as
-    | { sandbox_mode: number }
-    | undefined;
-  const isSandbox = Boolean(page.is_sandbox || workspace?.sandbox_mode);
-
   const pubId = generateId('pub');
-
-  if (isSandbox) {
-    const mockMetaPostId = `${page.meta_page_id}_sandbox_${pubId}`;
-    db.exec('BEGIN;');
-    try {
-      db.prepare(
-        `INSERT INTO published_posts (
-          id, workspace_id, page_id, content_id, meta_post_id, permalink_url,
-          publish_mode, status, idempotency_key, attempts, published_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'SANDBOX', 'PUBLISHED', ?, 1, datetime('now'))
-        ON CONFLICT(idempotency_key) DO UPDATE SET status = 'PUBLISHED', meta_post_id = excluded.meta_post_id, published_at = datetime('now')`
-      ).run(pubId, params.workspaceId, page.id, content.id, mockMetaPostId, null, idempotencyKey);
-
-      db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHED', updated_at = datetime('now') WHERE id = ?").run(
-        content.id
-      );
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
-
-    logAuditEvent({
-      workspaceId: params.workspaceId,
-      actorUserId: params.actorUserId,
-      pageId: page.id,
-      action: 'POST_PUBLISHED_SANDBOX',
-      resourceType: 'published_post',
-      resourceId: pubId,
-      details: { contentId: content.id, metaPostId: mockMetaPostId },
-    });
-
-    return {
-      alreadyPublished: false,
-      mode: 'SANDBOX',
-      metaPostId: mockMetaPostId,
-      publishedPostId: pubId,
-    };
-  }
 
   // Live Meta Graph API publication (supports text feed, photo posts with public HTTPS URL, and scheduled posts)
   try {
@@ -1565,6 +1526,7 @@ export async function publishPostToMetaOrSandbox(params: {
           classified.message,
           page.id
         );
+        queueLocalChange({ workspaceId: params.workspaceId, tableName: 'facebook_pages', recordId: page.id, operation: 'UPDATE' });
       }
       throw classified;
     }
@@ -1590,6 +1552,15 @@ export async function publishPostToMetaOrSandbox(params: {
       db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHED', updated_at = datetime('now') WHERE id = ?").run(
         content.id
       );
+      queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
+
+      queueLocalChange({
+        workspaceId: params.workspaceId,
+        tableName: 'published_posts',
+        recordId: pubId,
+        operation: 'INSERT',
+      });
+
       db.exec('COMMIT;');
     } catch (err) {
       db.exec('ROLLBACK;');
@@ -1621,9 +1592,17 @@ export async function publishPostToMetaOrSandbox(params: {
       ON CONFLICT(idempotency_key) DO UPDATE SET status = 'FAILED', attempts = attempts + 1, error_message = excluded.error_message`
     ).run(pubId, params.workspaceId, page.id, content.id, idempotencyKey, errMsg);
 
+    queueLocalChange({
+      workspaceId: params.workspaceId,
+      tableName: 'published_posts',
+      recordId: pubId,
+      operation: 'INSERT',
+    });
+
     db.prepare("UPDATE generated_content SET lifecycle_status = 'FAILED', updated_at = datetime('now') WHERE id = ?").run(
       content.id
     );
+    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
     throw err;
   }
 }
@@ -1636,10 +1615,6 @@ export async function dispatchMetaCommentReply(params: {
   const db = getDb();
   const page = db.prepare('SELECT * FROM facebook_pages WHERE id = ?').get(params.pageId) as Record<string, any> | undefined;
   if (!page) throw new Error('Page not found');
-  if (page.is_sandbox) {
-    return { mode: 'SANDBOX', metaReplyId: `sandbox_reply_${generateId()}` };
-  }
-
   const token = assertPagePermissionAndToken(page, 'pages_manage_engagement');
   const version = getGraphApiVersion();
   const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(params.metaCommentId)}/comments`;
@@ -1678,19 +1653,6 @@ export async function fetchLivePageFeed(workspaceId: string, pageId: string, lim
     .get(pageId, workspaceId) as Record<string, any> | undefined;
   if (!page) throw new MetaOAuthError('OAUTH_ERROR', 'Page not found', { httpStatus: 404 });
 
-  if (page.is_sandbox) {
-    const localPosts = db
-      .prepare(
-        `SELECT pp.id, pp.meta_post_id, pp.permalink_url, pp.published_at, gc.headline, gc.short_caption
-         FROM published_posts pp
-         JOIN generated_content gc ON gc.id = pp.content_id
-         WHERE pp.workspace_id = ? AND pp.page_id = ?
-         ORDER BY pp.published_at DESC LIMIT ?`
-      )
-      .all(workspaceId, pageId, limit);
-    return { mode: 'SANDBOX', posts: localPosts };
-  }
-
   const token = assertPagePermissionAndToken(page, 'pages_read_engagement');
   const version = getGraphApiVersion();
   let resp: Response;
@@ -1721,10 +1683,6 @@ export async function syncLivePageInsights(workspaceId: string, pageId: string) 
     .prepare('SELECT * FROM facebook_pages WHERE id = ? AND workspace_id = ?')
     .get(pageId, workspaceId) as Record<string, any> | undefined;
   if (!page) throw new MetaOAuthError('OAUTH_ERROR', 'Page not found', { httpStatus: 404 });
-
-  if (page.is_sandbox) {
-    return { mode: 'SANDBOX', syncedMetrics: 0, note: 'Sandbox pages maintain simulated analytics metrics.' };
-  }
 
   const token = assertPagePermissionAndToken(page, 'read_insights');
   const version = getGraphApiVersion();
@@ -1805,8 +1763,6 @@ export async function checkConnectionsExpiry(workspaceId: string) {
     let newStatus = conn.status;
     if (conn.status === 'DISCONNECTED') {
       newStatus = 'DISCONNECTED';
-    } else if (conn.is_sandbox) {
-      newStatus = 'SANDBOX';
     } else if (!conn.encrypted_user_token) {
       newStatus = 'REAUTH_REQUIRED';
     } else if (conn.token_expires_at) {
@@ -1816,7 +1772,7 @@ export async function checkConnectionsExpiry(workspaceId: string) {
       else newStatus = 'ACTIVE';
     }
 
-    if (newStatus !== 'DISCONNECTED' && !conn.is_sandbox && conn.encrypted_user_token) {
+    if (newStatus !== 'DISCONNECTED' && conn.encrypted_user_token) {
       try {
         decryptSecret(conn.encrypted_user_token);
       } catch {
@@ -1839,10 +1795,6 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
     .prepare('SELECT * FROM facebook_pages WHERE id = ? AND workspace_id = ?')
     .get(pageId, workspaceId) as Record<string, any> | undefined;
   if (!page) throw new Error('Page not found');
-
-  if (page.is_sandbox) {
-    return { mode: 'SANDBOX', syncedComments: 0, note: 'Sandbox pages receive simulated comments directly.' };
-  }
 
   const token = assertPagePermissionAndToken(page, 'pages_read_user_content');
   const version = getGraphApiVersion();
@@ -1885,6 +1837,8 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
         .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
         .get(page.id, post.id) as { id: string };
 
+      queueLocalChange({ workspaceId, tableName: 'conversations', recordId: convRow.id, operation: 'INSERT' });
+      const commentId = generateId('cmt');
       const res = db
         .prepare(
           `INSERT OR IGNORE INTO comments (
@@ -1892,7 +1846,7 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
-          generateId('cmt'),
+          commentId,
           workspaceId,
           page.id,
           convRow.id,
@@ -1901,7 +1855,10 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
           c.from?.id || null,
           c.message || ''
         );
-      if (res.changes > 0) syncedComments += 1;
+      if (res.changes > 0) {
+        syncedComments += 1;
+        queueLocalChange({ workspaceId, tableName: 'comments', recordId: commentId, operation: 'INSERT' });
+      }
     }
   }
 
@@ -1921,27 +1878,6 @@ export async function importPageHistoricalPosts(workspaceId: string, pageId: str
      VALUES (?, ?, 'IMPORTING', datetime('now'))
      ON CONFLICT(page_id) DO UPDATE SET sync_status = 'IMPORTING', last_error = '', updated_at = datetime('now')`
   ).run(page.id, workspaceId);
-
-  if (page.is_sandbox) {
-    const mockPosts = [
-      { id: 'sandbox_post_1', message: 'Announcing our new AI social media automation workflow update!', type: 'status', likes: 142, comments: 28, shares: 12, time: new Date(Date.now() - 86400000 * 2).toISOString() },
-      { id: 'sandbox_post_2', message: 'Top 5 marketing strategies for scaling Facebook Pages in 2026.', type: 'link', likes: 215, comments: 45, shares: 34, time: new Date(Date.now() - 86400000 * 5).toISOString() },
-    ];
-    let count = 0;
-    for (const p of mockPosts) {
-      db.prepare(
-        `INSERT INTO facebook_page_historical_posts (
-          id, workspace_id, page_id, meta_post_id, message, post_type, likes_count, comments_count, shares_count, created_time
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(page_id, meta_post_id) DO UPDATE SET message = excluded.message, likes_count = excluded.likes_count`
-      ).run(generateId('hist'), workspaceId, page.id, p.id, p.message, p.type, p.likes, p.comments, p.shares, p.time);
-      count++;
-    }
-    db.prepare(
-      `UPDATE page_import_sync_states SET sync_status = 'COMPLETED', total_imported = ?, last_synced_at = datetime('now'), updated_at = datetime('now') WHERE page_id = ?`
-    ).run(count, page.id);
-    return { mode: 'SANDBOX', importedCount: count };
-  }
 
   const token = assertPagePermissionAndToken(page, 'pages_read_engagement');
   const version = getGraphApiVersion();

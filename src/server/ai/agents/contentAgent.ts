@@ -1,5 +1,6 @@
 import { Type } from '@google/genai';
 import { getDb } from '../../db/database.ts';
+import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { getAIProvider } from '../geminiClient.ts';
 import { generateId, wrapUntrustedData } from '../../security/crypto.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
@@ -191,6 +192,8 @@ Generate a complete Facebook post package.`,
     JSON.stringify(data.sensitivityFlags ?? []),
     idempotencyKey
   );
+
+  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: contentId, operation: 'INSERT' });
 
   if (params.topicId) {
     db.prepare("UPDATE research_topics SET status = 'DRAFTED' WHERE id = ? AND page_id = ?").run(

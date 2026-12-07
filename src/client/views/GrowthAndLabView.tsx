@@ -28,6 +28,8 @@ export const GrowthAndLabView: React.FC<{
 
   // Experiments state
   const [experiments, setExperiments] = useState<Array<Record<string, any>>>([]);
+  const [evaluatingId, setEvaluatingId] = useState<string | null>(null);
+  const [evalForm, setEvalForm] = useState({ sampleA: '', sampleB: '', metricRateA: '', metricRateB: '' });
   const [expForm, setExpForm] = useState({
     title: '',
     hypothesis: '',
@@ -516,22 +518,83 @@ export const GrowthAndLabView: React.FC<{
                 </div>
                 <div className="flex items-center gap-2">
                   {ex.status === 'RUNNING' && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.patch(`/api/experiments/${ex.id}`, {
-                          nextStatus: 'COMPLETED',
-                          sampleA: 320,
-                          sampleB: 310,
-                          metricRateA: 3.1,
-                          metricRateB: 4.4,
-                        });
-                        await loadAll();
-                      }}
-                      className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
-                    >
-                      <Play className="w-3.5 h-3.5" /> Complete &amp; Evaluate
-                    </button>
+                    evaluatingId === ex.id ? (
+                      <div className="flex flex-wrap items-end gap-2">
+                        <div>
+                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Samples A</label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={evalForm.sampleA}
+                            onChange={(e) => setEvalForm((f) => ({ ...f, sampleA: e.target.value }))}
+                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Samples B</label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={evalForm.sampleB}
+                            onChange={(e) => setEvalForm((f) => ({ ...f, sampleB: e.target.value }))}
+                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Rate A %</label>
+                          <input
+                            type="number"
+                            step="0.1"
+                            value={evalForm.metricRateA}
+                            onChange={(e) => setEvalForm((f) => ({ ...f, metricRateA: e.target.value }))}
+                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Rate B %</label>
+                          <input
+                            type="number"
+                            step="0.1"
+                            value={evalForm.metricRateB}
+                            onChange={(e) => setEvalForm((f) => ({ ...f, metricRateB: e.target.value }))}
+                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.patch(`/api/experiments/${ex.id}`, {
+                              nextStatus: 'COMPLETED',
+                              sampleA: Number(evalForm.sampleA) || 0,
+                              sampleB: Number(evalForm.sampleB) || 0,
+                              metricRateA: Number(evalForm.metricRateA) || 0,
+                              metricRateB: Number(evalForm.metricRateB) || 0,
+                            });
+                            setEvaluatingId(null);
+                            setEvalForm({ sampleA: '', sampleB: '', metricRateA: '', metricRateB: '' });
+                            await loadAll();
+                          }}
+                          className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" /> Submit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setEvaluatingId(null); setEvalForm({ sampleA: '', sampleB: '', metricRateA: '', metricRateB: '' }); }}
+                          className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setEvaluatingId(ex.id)}
+                        className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Complete &amp; Evaluate
+                      </button>
+                    )
                   )}
                 </div>
               </div>

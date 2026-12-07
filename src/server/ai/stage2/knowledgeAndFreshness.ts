@@ -1,5 +1,6 @@
 import { Type } from '@google/genai';
 import { getDb } from '../../db/database.ts';
+import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { getAIProvider } from '../geminiClient.ts';
 import { generateId, wrapUntrustedData } from '../../security/crypto.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
@@ -459,6 +460,8 @@ Original Hashtags: ${original.hashtags_json}`,
       `Localized to ${params.targetLanguage}${params.targetRegion ? ` (${params.targetRegion})` : ''} — awaiting operator review`,
       generateId('pubidem')
     );
+
+    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: newId, operation: 'INSERT' });
 
     const freshness = checkAndIndexContentFreshness({
       workspaceId: params.workspaceId,

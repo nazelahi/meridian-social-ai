@@ -121,7 +121,6 @@ export function bootstrapFirstAdmin(params: {
     userId.slice(-4);
 
   const passwordHash = hashPassword(params.password);
-  const sandboxDefault = process.env.SANDBOX_MODE === 'false' ? 0 : 1;
 
   db.exec('BEGIN;');
   try {
@@ -137,14 +136,13 @@ export function bootstrapFirstAdmin(params: {
     );
 
     db.prepare(
-      `INSERT INTO workspaces (id, name, slug, timezone, sandbox_mode, gemini_model)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO workspaces (id, name, slug, timezone, gemini_model)
+       VALUES (?, ?, ?, ?, ?)`
     ).run(
       workspaceId,
       params.workspaceName.trim() || 'Meridian Command',
       slug,
       params.timezone || 'America/Los_Angeles',
-      sandboxDefault,
       'gemini-4-hydrogen'
     );
 

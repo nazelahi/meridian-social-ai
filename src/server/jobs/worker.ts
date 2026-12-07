@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { getDb } from '../db/database.ts';
 import { aiOrchestrator } from '../ai/orchestrator.ts';
-import { checkConnectionsExpiry, publishPostToMetaOrSandbox } from '../meta/metaClient.ts';
+import { checkConnectionsExpiry, publishPostToMeta } from '../meta/metaClient.ts';
+import { runCloudSyncTick, stopCloudSync, queueLocalChange } from '../db/supabaseSync.ts';
 import { claimNextJob, completeJob, enqueueJob, failJob } from './jobQueue.ts';
 import { generateId } from '../security/crypto.ts';
 import { parseJsonSafe } from '../middleware/security.ts';
@@ -11,6 +12,7 @@ import { runAutomationWorkflow } from './workflowEngine.ts';
 const WORKER_ID = `wrk_${crypto.randomBytes(4).toString('hex')}`;
 let pollTimer: NodeJS.Timeout | null = null;
 let scheduleTimer: NodeJS.Timeout | null = null;
+let cloudSyncTimer: NodeJS.Timeout | null = null;
 let isShuttingDown = false;
 
 export async function processSingleJob(job: Record<string, any>): Promise<unknown> {
@@ -96,7 +98,7 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
 
     case 'PUBLISHING_SCHEDULER': {
       if (!job.page_id || !payload.contentId) throw new Error('page_id and contentId required');
-      return publishPostToMetaOrSandbox({
+      return publishPostToMeta({
         workspaceId: job.workspace_id,
         pageId: job.page_id,
         contentId: String(payload.contentId),
@@ -137,6 +139,8 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
               .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
               .get(page.id, threadId) as { id: string };
 
+            queueLocalChange({ workspaceId: page.workspace_id, tableName: 'conversations', recordId: convRow.id, operation: 'INSERT' });
+
             const commentId = generateId('cmt');
             db.prepare(
               `INSERT OR IGNORE INTO comments (
@@ -159,6 +163,7 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
               .get(page.id, String(change.value.comment_id)) as { id: string } | undefined;
 
             if (inserted) {
+              queueLocalChange({ workspaceId: page.workspace_id, tableName: 'comments', recordId: inserted.id, operation: 'INSERT' });
               enqueueJob({
                 workspaceId: page.workspace_id,
                 pageId: page.id,
@@ -296,10 +301,18 @@ export function startBackgroundWorker(): void {
     runSchedulerTick();
   }, 30_000);
 
+  // Cloud sync: push queued rows to Supabase periodically (also triggered per-mutation).
+  cloudSyncTimer = setInterval(() => {
+    void runCloudSyncTick();
+  }, 15_000);
+
   // Run initial scheduler sweep after boot
   setTimeout(() => {
     if (!isShuttingDown) runSchedulerTick();
   }, 2000);
+  setTimeout(() => {
+    if (!isShuttingDown) void runCloudSyncTick();
+  }, 5000);
 }
 
 export function stopBackgroundWorker(): void {
@@ -312,6 +325,11 @@ export function stopBackgroundWorker(): void {
     clearInterval(scheduleTimer);
     scheduleTimer = null;
   }
+  if (cloudSyncTimer) {
+    clearInterval(cloudSyncTimer);
+    cloudSyncTimer = null;
+  }
+  stopCloudSync();
   // Release any active locks held by this worker instance
   try {
     const db = getDb();

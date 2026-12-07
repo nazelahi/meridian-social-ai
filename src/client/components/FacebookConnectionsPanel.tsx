@@ -47,7 +47,7 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
 
   const cfg = statusData?.config ?? {};
   const connections: MetaConnectionDTO[] = statusData?.connections ?? [];
-  const liveConnections = connections.filter((c) => !c.isSandbox && c.status !== 'DISCONNECTED');
+  const liveConnections = connections.filter((c) => c.status !== 'DISCONNECTED');
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -302,7 +302,7 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
       {connections.length > 0 && (
         <div className="space-y-4">
           {connections.map((conn) => {
-            const isHealthy = conn.status === 'ACTIVE' || conn.status === 'SANDBOX';
+            const isHealthy = conn.status === 'ACTIVE';
             return (
               <div key={conn.id} className="surface-card rounded-2xl p-5 space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-4">
@@ -333,11 +333,6 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
                         >
                           {conn.status}
                         </span>
-                        {conn.isSandbox && (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-[var(--bg-inset)] text-[var(--text-muted)] border border-[var(--border-default)]">
-                            Sandbox Connection
-                          </span>
-                        )}
                         {!conn.isOwnedByCurrentUser && (
                           <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-[var(--bg-inset)] text-[var(--text-muted)]">
                             Workspace Teammate
@@ -365,8 +360,7 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
                     </div>
                   </div>
 
-                  {!conn.isSandbox && (
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {conn.status !== 'DISCONNECTED' && (
                         <button
                           type="button"
@@ -429,7 +423,6 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
                           </button>
                         ))}
                     </div>
-                  )}
                 </div>
 
                 {/* Connected Pages List */}
@@ -502,7 +495,7 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
                                   <RefreshCw className={`w-3 h-3 ${busyPageId === pg.id ? 'animate-spin' : ''}`} />
                                   <span>Refresh</span>
                                 </button>
-                                {!pg.isSandbox && pg.missingScopes.length > 0 && (
+                                {pg.missingScopes.length > 0 && (
                                   <button
                                     type="button"
                                     onClick={() =>
