@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Social AI",
+  "description": "Autonomous AI Facebook Page Management, Research, Content Studio, Community Inbox, Lead CRM, and Marketing Intelligence Platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

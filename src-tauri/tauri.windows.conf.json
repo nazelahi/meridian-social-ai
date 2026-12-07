@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "titleBarStyle": "Default",
+        "width": 1360,
+        "height": 880,
+        "minWidth": 1024,
+        "minHeight": 720
+      }
+    ]
+  }
+}
