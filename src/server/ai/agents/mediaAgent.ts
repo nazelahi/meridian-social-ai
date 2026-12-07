@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDb } from '../../db/database.ts';
+import { MEDIA_DIR, ensureMediaDir } from '../../mediaStore.ts';
 import { generateId, validateExternalUrl } from '../../security/crypto.ts';
 
 export type MediaProviderType =
@@ -84,8 +85,8 @@ export async function runThumbnailMediaAgent(params: {
   const promptUsed = params.promptOverride || content.image_prompt || content.thumbnail_concept || content.headline;
 
   let mediaUrl = '';
-  const mediaDir = path.resolve(process.cwd(), 'data', 'media');
-  fs.mkdirSync(mediaDir, { recursive: true });
+  const mediaDir = MEDIA_DIR;
+  ensureMediaDir();
 
   if (provider === 'user_upload' || provider === 'stock_licensed') {
     if (!params.customMediaUrl) {

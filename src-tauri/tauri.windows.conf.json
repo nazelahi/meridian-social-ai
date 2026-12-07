@@ -3,7 +3,7 @@
   "app": {
     "windows": [
       {
-        "titleBarStyle": "Default",
+        "titleBarStyle": "Visible",
         "width": 1360,
         "height": 880,
         "minWidth": 1024,

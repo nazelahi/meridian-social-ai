@@ -520,6 +520,10 @@ export function getAIProviderSettingsOverview(params: {
     )
     .get(params.workspaceId) as Record<string, number>;
 
+  const memberCountRow = db
+    .prepare('SELECT COUNT(*) as c FROM workspace_members WHERE workspace_id = ?')
+    .get(params.workspaceId) as { c: number };
+
   const byFeature = db
     .prepare(
       `SELECT agent_name as feature, model_name as model, COALESCE(key_scope, 'unattributed') as keyScope,
@@ -537,6 +541,7 @@ export function getAIProviderSettingsOverview(params: {
 
   return {
     ...resolution,
+    memberCount: Number(memberCountRow?.c || 0),
     canManageWorkspaceKey: params.role === 'owner' || params.role === 'admin',
     models: GEMINI_MODEL_CATALOG,
     usageSummary: {

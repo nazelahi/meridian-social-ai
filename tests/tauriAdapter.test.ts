@@ -91,7 +91,7 @@ test('Tauri & Web Platform Adapter Suite', async (t) => {
     const conf = JSON.parse(raw);
     assert.strictEqual(conf.productName, 'Meridian Social AI');
     assert.strictEqual(conf.identifier, 'com.meridian.socialai');
-    assert.strictEqual(conf.app.windows[0].titleBarStyle, 'Overlay');
+    assert.strictEqual(conf.app.windows[0].titleBarStyle, 'Visible');
     assert.deepStrictEqual(conf.plugins['deep-link'].desktop.schemes, ['meridian']);
   });
 

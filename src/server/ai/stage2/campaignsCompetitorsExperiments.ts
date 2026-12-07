@@ -1,6 +1,5 @@
 import { Type } from '@google/genai';
 import { getDb } from '../../db/database.ts';
-import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { getAIProvider } from '../geminiClient.ts';
 import { generateId, wrapUntrustedData } from '../../security/crypto.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
@@ -505,7 +504,6 @@ Source References: ${original.source_references_json}`,
     generateId('pubidem')
   );
 
-  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: newId, operation: 'INSERT' });
 
   const freshness = checkAndIndexContentFreshness({
     workspaceId: params.workspaceId,
@@ -632,7 +630,6 @@ Available Researched Topics: ${JSON.stringify(topics)}`,
         generateId('pubidem')
       );
 
-      queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: contentId, operation: 'INSERT' });
 
       createdSlots.push({ contentId, scheduledFor: iso, headline: slot.headlineIdea, pillar: slot.pillar });
     }

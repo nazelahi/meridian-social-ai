@@ -78,13 +78,13 @@ class MockAIProvider implements AIProvider {
       };
     }
     if (options.agentName === 'content_generation') {
-      const words320 = Array.from({ length: 320 }, (_, i) => (i % 12 === 0 ? 'architecture' : 'engineering')).join(' ');
+      const words100 = Array.from({ length: 100 }, (_, i) => (i % 12 === 0 ? 'architecture' : 'engineering')).join(' ');
       const sensitive = options.prompt.includes('unverified medical cure');
       return {
         text: '{}',
         parsed: {
           headline: sensitive ? 'Unverified medical cure claim' : 'Why Edge Orchestration Cuts p99 Latency in Half',
-          bodyText: words320,
+          bodyText: words100,
           shortCaption: 'Practical lessons from moving API routing to the edge.',
           hashtags: ['#CloudArchitecture', '#Engineering', '#EdgeCompute'],
           callToAction: 'Which workload gave your team the biggest latency win this quarter?',
@@ -259,7 +259,7 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
     pageId: autoPage.id,
     topicId: String(resOut.topics[0].id),
   });
-  assert.equal(trustedPkg.content.wordCount, 320);
+  assert.equal(trustedPkg.content.wordCount, 100);
   assert.equal(trustedPkg.policy.recommendedLifecycleStatus, 'AUTO_APPROVED');
   assert.equal(trustedPkg.policy.riskClassification, 'LOW');
 

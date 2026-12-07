@@ -1,3 +1,5 @@
+import { resolveApiUrl } from './apiBase.ts';
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -19,7 +21,7 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
       headers.set('Authorization', `Bearer ${token}`);
     }
 
-    const res = await fetch(path, { ...options, headers });
+    const res = await fetch(resolveApiUrl(path), { ...options, headers });
     if (res.status === 401) {
       onUnauthorized();
     }

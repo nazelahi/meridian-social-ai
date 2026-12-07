@@ -1,6 +1,7 @@
 import { getDb } from '../db/database.ts';
 import { generateId } from '../security/crypto.ts';
 import { JobStatus, JobType } from '../../shared/types.ts';
+import { recordActivity } from '../services/activityService.ts';
 
 export interface EnqueueJobParams {
   workspaceId: string;
@@ -18,11 +19,21 @@ export function enqueueJob(params: EnqueueJobParams): { id: string; deduplicated
   if (params.idempotencyKey) {
     const existing = db
       .prepare(
-        `SELECT id FROM background_jobs
-         WHERE idempotency_key = ? AND status IN ('PENDING', 'RUNNING', 'RETRY_PENDING', 'COMPLETED')`
+        `SELECT id, status FROM background_jobs WHERE idempotency_key = ?`
       )
-      .get(params.idempotencyKey) as { id: string } | undefined;
+      .get(params.idempotencyKey) as { id: string; status: string } | undefined;
     if (existing) {
+      // Terminal-failed jobs may be retried by resetting the same row —
+      // otherwise the UNIQUE key would block the daily job forever.
+      if (existing.status === 'FAILED' || existing.status === 'DEAD_LETTER' || existing.status === 'CANCELLED') {
+        db.prepare(
+          `UPDATE background_jobs
+           SET status = 'PENDING', attempts = 0, last_error = NULL,
+               locked_by = NULL, locked_until = NULL, run_after = ?, updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(params.runAfterIso ?? new Date().toISOString().replace('T', ' ').slice(0, 19), existing.id);
+        return { id: existing.id, deduplicated: false };
+      }
       return { id: existing.id, deduplicated: true };
     }
   }
@@ -106,6 +117,27 @@ export function completeJob(jobId: string, result?: unknown): void {
      SET status = 'COMPLETED', locked_by = NULL, locked_until = NULL, result_json = ?, updated_at = datetime('now')
      WHERE id = ?`
   ).run(JSON.stringify(result ?? {}), jobId);
+  recordJobActivity(jobId, 'AUTOMATION', 'INFO', `Job ${jobId} completed`);
+}
+
+function recordJobActivity(jobId: string, eventType: string, status: string, title: string) {
+  try {
+    const job = getDb()
+      .prepare('SELECT workspace_id, page_id, job_type FROM background_jobs WHERE id = ?')
+      .get(jobId) as { workspace_id: string; page_id: string | null; job_type: string } | undefined;
+    if (!job) return;
+    recordActivity({
+      workspaceId: job.workspace_id,
+      eventType,
+      source: 'automation',
+      pageId: job.page_id,
+      relatedRecordId: jobId,
+      title,
+      description: `Job type: ${job.job_type}`,
+      status: status as any,
+      idempotencyKey: `job_${jobId}_${eventType}`,
+    });
+  } catch { /* activity logging must never break the job pipeline */ }
 }
 
 export function failJob(jobId: string, errorMessage: string): JobStatus {
@@ -125,6 +157,12 @@ export function failJob(jobId: string, errorMessage: string): JobStatus {
      SET status = ?, locked_by = NULL, locked_until = NULL, last_error = ?, run_after = ?, updated_at = datetime('now')
      WHERE id = ?`
   ).run(nextStatus, errorMessage.slice(0, 500), nextRunAfter, jobId);
+
+  if (nextStatus === 'DEAD_LETTER') {
+    recordJobActivity(jobId, 'ERROR', 'ERROR', `Job dead-lettered: ${errorMessage.slice(0, 120)}`);
+  } else {
+    recordJobActivity(jobId, 'AUTOMATION', 'WARNING', `Job failed, retry scheduled: ${errorMessage.slice(0, 120)}`);
+  }
 
   return nextStatus;
 }

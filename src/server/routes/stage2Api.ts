@@ -25,6 +25,7 @@ import {
   localizeExistingContent,
   updatePageKnowledgeItem,
 } from '../ai/stage2/knowledgeAndFreshness.ts';
+import { checkDuplicateContent } from '../services/duplicateDetection.ts';
 import {
   createAICampaignPlan,
   createContentExperiment,
@@ -41,8 +42,7 @@ import {
   recordLearningFeedback,
 } from '../ai/stage2/learningAndAnalytics.ts';
 import { runAutomationWorkflow } from '../jobs/workflowEngine.ts';
-import { syncPageCommentsFallback, importPageHistoricalPosts } from '../meta/metaClient.ts';
-import { getHybridSyncStatus, processSyncQueue } from '../db/supabaseSync.ts';
+import { syncPageCommentsFallback, syncPageMessengerFallback, importPageHistoricalPosts } from '../meta/metaClient.ts';
 import { aiOrchestrator } from '../ai/orchestrator.ts';
 import { sendRouteError } from '../ai/byokService.ts';
 import { KnowledgeCategory, RepurposeFormat } from '../../shared/types.ts';
@@ -81,6 +81,18 @@ export function createStage2Router() {
     }
   });
 
+  router.delete('/director/threads/:threadId', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const result = getDb()
+        .prepare('DELETE FROM director_threads WHERE id = ? AND workspace_id = ?')
+        .run(String(req.params.threadId), req.auth!.workspaceId);
+      if (result.changes === 0) return res.status(404).json({ error: 'Thread not found' });
+      res.json({ deleted: true });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
   router.post('/director/ask', async (req: AuthedRequest, res) => {
     try {
       const { threadId, scopePageId, message } = req.body ?? {};
@@ -104,7 +116,7 @@ export function createStage2Router() {
 
   router.post('/director/execute', requireRole('editor'), async (req: AuthedRequest, res) => {
     try {
-      const { messageId, actionType, pageId, briefOrGoal } = req.body ?? {};
+      const { messageId, actionType, pageId, briefOrGoal, confirmed } = req.body ?? {};
       const out = await executeDirectorAction({
         workspaceId: req.auth!.workspaceId,
         userId: req.auth!.userId,
@@ -113,6 +125,7 @@ export function createStage2Router() {
         actionType: actionType as DirectorActionType,
         pageId: pageId ? String(pageId) : null,
         briefOrGoal: briefOrGoal ? String(briefOrGoal) : undefined,
+        confirmed: confirmed === true,
       });
       logAuditEvent({
         workspaceId: req.auth!.workspaceId,
@@ -277,6 +290,46 @@ export function createStage2Router() {
     res.json(freshness);
   });
 
+  router.post('/content/:contentId/duplicate-check', requireRole('editor'), (req: AuthedRequest, res) => {
+    const db = getDb();
+    const content = db
+      .prepare('SELECT * FROM generated_content WHERE id = ? AND workspace_id = ?')
+      .get(String(req.params.contentId), req.auth!.workspaceId) as Record<string, any> | undefined;
+    if (!content) {
+      res.status(404).json({ error: 'Content not found' });
+      return;
+    }
+    const media = db
+      .prepare('SELECT media_url FROM generated_media WHERE content_id = ? AND is_selected = 1 LIMIT 1')
+      .get(content.id) as { media_url?: string } | undefined;
+    const result = checkDuplicateContent({
+      workspaceId: req.auth!.workspaceId,
+      pageId: content.page_id,
+      contentId: content.id,
+      text: `${content.headline || ''} ${content.body_text || ''} ${parseJsonSafe<string[]>(content.hashtags_json, []).join(' ')}`,
+      mediaUrl: media?.media_url ?? null,
+      scheduledFor: content.scheduled_for ?? null,
+      contentType: content.content_category || 'post',
+    });
+    res.json(result);
+  });
+
+  router.post('/duplicate-check', requireRole('editor'), (req: AuthedRequest, res) => {
+    const pageId = String(req.body?.pageId || '');
+    if (!pageId) { res.status(400).json({ error: 'pageId required' }); return; }
+    const result = checkDuplicateContent({
+      workspaceId: req.auth!.workspaceId,
+      pageId,
+      contentId: req.body?.contentId ?? null,
+      text: String(req.body?.text || ''),
+      mediaUrl: req.body?.mediaUrl ?? null,
+      mediaFilePath: req.body?.mediaFilePath ?? null,
+      scheduledFor: req.body?.scheduledFor ?? null,
+      contentType: req.body?.contentType ?? 'post',
+    });
+    res.json(result);
+  });
+
   router.post('/content/:contentId/repurpose', requireRole('editor'), async (req: AuthedRequest, res) => {
     try {
       const format = String(req.body?.format || 'short_engagement') as RepurposeFormat;
@@ -395,7 +448,13 @@ export function createStage2Router() {
     try {
       const page = assertPageInWorkspace(req.auth!.workspaceId, String(req.body?.pageId));
       const out = await syncPageCommentsFallback(req.auth!.workspaceId, page.id);
-      res.json(out);
+      let messenger: Record<string, unknown> | null = null;
+      try {
+        messenger = (await syncPageMessengerFallback(req.auth!.workspaceId, page.id)) as Record<string, unknown>;
+      } catch (err: unknown) {
+        messenger = { error: err instanceof Error ? err.message : 'Messenger sync failed' };
+      }
+      res.json({ ...out, messenger });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -972,21 +1031,6 @@ export function createStage2Router() {
     try {
       const page = assertPageInWorkspace(req.auth!.workspaceId, String(req.params.pageId));
       const out = await importPageHistoricalPosts(req.auth!.workspaceId, page.id);
-      res.json(out);
-    } catch (err: any) {
-      sendRouteError(res, err, 400);
-    }
-  });
-
-  // ---- 13. HYBRID SQLITE + SUPABASE SYNC ENGINE ----
-  router.get('/sync/status', (req: AuthedRequest, res) => {
-    const status = getHybridSyncStatus(req.auth!.workspaceId);
-    res.json(status);
-  });
-
-  router.post('/sync/trigger', requireRole('editor'), async (req: AuthedRequest, res) => {
-    try {
-      const out = await processSyncQueue(req.auth!.workspaceId);
       res.json(out);
     } catch (err: any) {
       sendRouteError(res, err, 400);

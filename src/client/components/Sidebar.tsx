@@ -13,7 +13,6 @@ import {
   BrainCircuit,
   Cpu,
   Plug,
-  Settings,
   LogOut,
   X,
   Bot,
@@ -48,7 +47,7 @@ export const NAV_ITEMS: NavItemSpec[] = [
   { id: 'strategy', label: 'AI Strategy', group: 'Audience & Growth', icon: BrainCircuit },
   { id: 'automation', label: 'Automation Center', group: 'Platform', icon: Cpu },
   { id: 'integrations', label: 'Integration Center', group: 'Platform', icon: Plug },
-  { id: 'settings', label: 'Settings', group: 'Platform', icon: Settings },
+  // Settings moved to the header — kept out of primary nav.
 ];
 
 const NAV_GROUPS: Array<NavItemSpec['group']> = [
@@ -145,9 +144,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       <aside
         aria-label="Primary Sidebar Navigation"
-        className={`fixed inset-y-0 left-0 z-40 flex flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-default)] transition-[width,transform] duration-200 ease-out lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-default)] transition-[width,transform] duration-200 ease-out lg:sticky lg:top-0 lg:h-dvh lg:overflow-hidden lg:translate-x-0 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
-        } ${effectiveCollapsed ? 'w-[256px] lg:w-[72px]' : 'w-[256px]'}`}
+        } ${effectiveCollapsed ? 'w-[200px] lg:w-[64px]' : 'w-[200px]'}`}
       >
         {/* Brand Header */}
         <div

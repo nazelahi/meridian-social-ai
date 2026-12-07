@@ -105,7 +105,7 @@ export function provisionWorkspacePages(workspaceId: string, userId: string): {
           preferred_writing_style, brand_voice, content_categories_json, topics_to_avoid_json,
           posting_frequency_per_day, target_word_count_min, target_word_count_max,
           historical_posts_summary, successful_patterns_json
-        ) VALUES (?, ?, ?, ?, ?, 'English', 'Clear narrative with concrete takeaways and a closing question', ?, ?, ?, 2, 300, 400, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, 'English', 'Clear narrative with concrete takeaways and a closing question', ?, ?, ?, 2, 60, 140, ?, ?)`
       ).run(
         generateId('prof'),
         workspaceId,

@@ -5,6 +5,8 @@ import { PageSummary } from './DashboardAndPages.tsx';
 import { KpiCard } from '../components/KpiCard.tsx';
 import { KpiSeriesPoint } from '../utils/kpiMetrics.ts';
 import { sendNotification } from '../adapters/platformAdapter.ts';
+import { resolveMediaUrl } from '../apiBase.ts';
+import { useAutoRefresh } from '../useAutoRefresh.ts';
 
 export const CalendarView: React.FC<{
   api: ApiClient;
@@ -12,8 +14,10 @@ export const CalendarView: React.FC<{
   selectedPageId: string;
 }> = ({ api, pages, selectedPageId }) => {
   const [items, setItems] = useState<Array<Record<string, any>>>([]);
+  const [planEntries, setPlanEntries] = useState<Array<Record<string, any>>>([]);
   const [planPageId, setPlanPageId] = useState(selectedPageId !== 'all' ? selectedPageId : pages[0]?.id || '');
   const [generating, setGenerating] = useState(false);
+  const [planning, setPlanning] = useState(false);
   const [strategySummary, setStrategySummary] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,11 +30,23 @@ export const CalendarView: React.FC<{
     const q = selectedPageId !== 'all' ? `?pageId=${selectedPageId}` : '';
     const r = await api.get<{ items: Array<Record<string, any>> }>(`/api/content${q}`);
     setItems(r.items);
+    if (planPageId) {
+      try {
+        const cal = await api.get<{ entries: Array<Record<string, any>> }>(
+          `/api/pages/${planPageId}/calendar?days=21`
+        );
+        setPlanEntries(cal.entries || []);
+      } catch {
+        setPlanEntries([]);
+      }
+    }
   };
 
   useEffect(() => {
     void load();
-  }, [selectedPageId]);
+  }, [selectedPageId, planPageId]);
+
+  useAutoRefresh(load, 60_000);
 
   const handleGenerateCalendar = async () => {
     if (!planPageId) return;
@@ -50,6 +66,30 @@ export const CalendarView: React.FC<{
       setError(err.message);
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleGeneratePlan = async () => {
+    if (!planPageId) return;
+    setPlanning(true);
+    setError(null);
+    try {
+      const res = await api.post<{ entries: number }>('/api/pages/' + planPageId + '/calendar/generate', {});
+      setStrategySummary(`AI weekly plan generated — ${res.entries} calendar entries created.`);
+      await load();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setPlanning(false);
+    }
+  };
+
+  const setEntryStatus = async (entryId: string, status: string) => {
+    try {
+      await api.patch('/api/calendar/' + entryId, { status });
+      await load();
+    } catch (err: any) {
+      setError(err.message);
     }
   };
 
@@ -93,6 +133,15 @@ export const CalendarView: React.FC<{
             <Sparkles className="w-3.5 h-3.5" />
             <span>{generating ? 'Planning 7 Days...' : 'Generate AI Strategic Calendar'}</span>
           </button>
+          <button
+            type="button"
+            onClick={handleGeneratePlan}
+            disabled={planning || !planPageId}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs border border-[var(--border-color)] hover:border-[var(--color-accent)]/40 cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>{planning ? 'Planning Week...' : 'AI Weekly Plan'}</span>
+          </button>
         </div>
       </div>
 
@@ -113,6 +162,7 @@ export const CalendarView: React.FC<{
             const target = it.scheduled_for || it.recommended_publish_time || it.created_at;
             return String(target || '').slice(0, 10) === day.dateStr;
           });
+          const dayEntries = planEntries.filter((en) => String(en.entry_date || '') === day.dateStr);
           return (
             <div key={day.dateStr} className="surface-card rounded-xl p-3.5 min-h-[220px] flex flex-col">
               <div className="text-xs font-medium text-[var(--accent-cyan)] pb-2 mb-2 border-b border-[var(--border-subtle)] flex items-center gap-1.5">
@@ -120,6 +170,22 @@ export const CalendarView: React.FC<{
                 <span>{day.label}</span>
               </div>
               <div className="space-y-2 flex-1">
+                {dayEntries.map((en) => (
+                  <div key={en.id} className="surface-inset p-2.5 rounded-lg text-xs border border-dashed border-[var(--color-accent)]/30">
+                    <div className="font-medium text-[var(--text-primary)] line-clamp-2">{en.topic || '(untitled)'}</div>
+                    <div className="text-[11px] text-[var(--text-muted)] mt-1 flex items-center gap-1 flex-wrap">
+                      <span className="uppercase tracking-wide text-[10px] text-[var(--color-accent)]">{en.category}</span>
+                      <span>· {en.status}</span>
+                      {en.hook ? <span className="italic line-clamp-1">· “{en.hook}”</span> : null}
+                    </div>
+                    {en.status === 'PLANNED' && (
+                      <div className="flex gap-1 mt-1.5">
+                        <button type="button" onClick={() => void setEntryStatus(en.id, 'APPROVED')} className="text-[10px] px-1.5 py-0.5 rounded border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10">Approve</button>
+                        <button type="button" onClick={() => void setEntryStatus(en.id, 'SKIPPED')} className="text-[10px] px-1.5 py-0.5 rounded border border-gray-500/40 text-gray-400 hover:bg-gray-500/10">Skip</button>
+                      </div>
+                    )}
+                  </div>
+                ))}
                 {dayPosts.map((post) => (
                   <div key={post.id} className="surface-inset p-2.5 rounded-lg text-xs">
                     <div className="font-medium text-[var(--text-primary)] line-clamp-2">{post.headline}</div>
@@ -174,6 +240,7 @@ export const PublishingQueueView: React.FC<{
   }, [selectedPageId, statusFilter]);
 
   const handleAction = async (id: string, action: 'approve' | 'reject' | 'cancel' | 'publish-now') => {
+    if (action === 'reject' && !window.confirm('Reject this post? It will be removed from the publishing pipeline.')) return;
     setFeedback(null);
     try {
       const body = action === 'approve' && scheduleInput[id] ? { scheduledFor: scheduleInput[id] } : undefined;
@@ -203,6 +270,20 @@ export const PublishingQueueView: React.FC<{
         res.freshnessWarning
           ? `Freshness check: ${res.maxSimilarityScore}% overlap (${res.freshnessWarning}).`
           : `Freshness check passed (${res.maxSimilarityScore ?? 0}% overlap with recent content).`
+      );
+      await load();
+    } catch (err: any) {
+      setFeedback(err.message);
+    }
+  };
+
+  const handleCheckDuplicate = async (id: string) => {
+    setFeedback(null);
+    try {
+      const res = await api.post<any>(`/api/content/${id}/duplicate-check`);
+      const color = res.status === 'UNIQUE' ? 'OK' : res.status;
+      setFeedback(
+        `${color}: ${res.reason} ${res.recommendedAction ? `— ${res.recommendedAction}` : ''} (score ${res.similarityScore ?? 0})`
       );
       await load();
     } catch (err: any) {
@@ -332,7 +413,7 @@ export const PublishingQueueView: React.FC<{
                   <div className="rounded-xl overflow-hidden border border-[var(--border-default)] bg-[var(--bg-inset)]">
                     {item.media_url ? (
                       <img
-                        src={item.media_url}
+                        src={resolveMediaUrl(item.media_url)}
                         alt={item.headline}
                         referrerPolicy="no-referrer"
                         className="w-full h-auto object-cover"
@@ -499,6 +580,15 @@ export const PublishingQueueView: React.FC<{
                     >
                       <ShieldCheck className="w-3.5 h-3.5" />
                       <span>Check Freshness</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCheckDuplicate(item.id)}
+                      className="btn-accent-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Duplicate Check</span>
                     </button>
 
                     {item.lifecycle_status !== 'PUBLISHED' && (

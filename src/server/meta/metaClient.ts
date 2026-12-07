@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDb } from '../db/database.ts';
+import { MEDIA_DIR, resolveMediaPath } from '../mediaStore.ts';
 import { decryptSecret, encryptSecret, generateId, validateExternalUrl } from '../security/crypto.ts';
 import {
   DiscoveredMetaPageDTO,
@@ -13,7 +15,8 @@ import {
   WorkspaceRole,
 } from '../../shared/types.ts';
 import { logAuditEvent, parseJsonSafe } from '../middleware/security.ts';
-import { queueLocalChange } from '../db/supabaseSync.ts';
+import { recordActivity } from '../services/activityService.ts';
+import { checkDuplicateContent, recordPublishingIdempotency } from '../services/duplicateDetection.ts';
 
 const OAUTH_STATE_TTL_SEC = 600;
 const EPHEMERAL_STATE_FALLBACK = crypto.randomBytes(32).toString('hex');
@@ -151,6 +154,43 @@ export function verifyOAuthState(state: string): { workspaceId: string; userId: 
   }
 }
 
+/**
+ * Aggregate permission coverage across a workspace's live Meta connections.
+ * A feature counts as available when every required scope appears in the union
+ * of scopes granted by at least one ACTIVE connection.
+ */
+export function summarizeScopeCoverage(
+  connections: Array<{ status: string; grantedScopes: string[] }>
+): {
+  activeConnections: number;
+  grantedScopes: string[];
+  missingDefaultScopes: string[];
+  unavailableFeatures: Array<{ featureId: string; label: string; missingScopes: string[] }>;
+} {
+  const active = connections.filter((c) => c.status !== 'DISCONNECTED');
+  const grantedSet = new Set(active.flatMap((c) => c.grantedScopes || []));
+  const grantedScopes = Array.from(grantedSet);
+
+  const missingDefaultScopes = META_PERMISSION_SPECS.filter(
+    (s) => s.defaultRequested && !grantedSet.has(s.scope)
+  ).map((s) => s.scope);
+
+  const unavailableFeatures = META_FEATURE_MATRIX.filter(
+    (feat) => !feat.requiredScopes.every((s) => grantedSet.has(s))
+  ).map((feat) => ({
+    featureId: feat.id,
+    label: feat.label,
+    missingScopes: feat.requiredScopes.filter((s) => !grantedSet.has(s)),
+  }));
+
+  return {
+    activeConnections: active.length,
+    grantedScopes,
+    missingDefaultScopes,
+    unavailableFeatures,
+  };
+}
+
 export function computeFeatureAvailability(grantedScopes: string[]): MetaFeatureAvailability[] {
   const granted = new Set(grantedScopes);
   return META_FEATURE_MATRIX.map((feat) => {
@@ -259,6 +299,8 @@ export function buildMetaOAuthUrl(params: {
   reconnectConnectionId?: string;
   includeBusinessManagement?: boolean;
   origin?: string;
+  /** Bypass META_LOGIN_CONFIG_ID and use the classic scope-based OAuth dialog. */
+  preferClassicAuth?: boolean;
 }) {
   const cfg = getMetaConfigStatus(params.origin);
   if (!cfg.configured) {
@@ -304,8 +346,13 @@ export function buildMetaOAuthUrl(params: {
   });
 
   const loginConfigId = process.env.META_LOGIN_CONFIG_ID?.trim();
-  if (loginConfigId && params.authType !== 'rerequest') {
-    query.set('config_id', loginConfigId);
+  const classicForced =
+    params.preferClassicAuth ||
+    process.env.META_FORCE_CLASSIC_AUTH === 'true' ||
+    process.env.META_FORCE_CLASSIC_AUTH === '1';
+  const useLoginConfig = Boolean(loginConfigId) && !classicForced;
+  if (useLoginConfig && params.authType !== 'rerequest') {
+    query.set('config_id', loginConfigId!);
   } else {
     query.set('scope', scopes.join(','));
   }
@@ -321,7 +368,7 @@ export function buildMetaOAuthUrl(params: {
     scopes,
     state,
     authType: params.authType || 'standard',
-    loginForBusiness: Boolean(loginConfigId && params.authType !== 'rerequest'),
+    loginForBusiness: Boolean(useLoginConfig && params.authType !== 'rerequest'),
   };
 }
 
@@ -1044,13 +1091,6 @@ export function connectSelectedMetaPages(params: {
         );
       }
 
-      queueLocalChange({
-        workspaceId: params.workspaceId,
-        tableName: 'facebook_pages',
-        recordId: pageId,
-        operation: existingPage ? 'UPDATE' : 'INSERT',
-      });
-
       syncPagePermissionsRows(db, pageId, grantedSet);
 
       db.prepare(
@@ -1231,7 +1271,6 @@ export async function refreshLivePageMetadataAndPermissions(params: {
       'Encrypted Page token could not be decrypted.',
       page.id
     );
-    queueLocalChange({ workspaceId: page.workspace_id, tableName: 'facebook_pages', recordId: page.id, operation: 'UPDATE' });
     throw new MetaOAuthError('TOKEN_EXPIRED', 'Stored Page token cannot be decrypted. Reconnect with Facebook.', {
       httpStatus: 401,
       recoverableAction: 'reconnect',
@@ -1267,7 +1306,6 @@ export async function refreshLivePageMetadataAndPermissions(params: {
     db.prepare(
       "UPDATE facebook_pages SET connection_status = ?, last_error = ?, updated_at = datetime('now') WHERE id = ?"
     ).run(nextStatus, classified.message, page.id);
-    queueLocalChange({ workspaceId: page.workspace_id, tableName: 'facebook_pages', recordId: page.id, operation: 'UPDATE' });
     throw classified;
   }
 
@@ -1375,6 +1413,17 @@ export async function publishPostToMeta(params: {
   contentId: string;
   actorUserId?: string | null;
   scheduledPublishTimeUnix?: number;
+  allowCrossPageDuplicate?: boolean;
+  allowRepost?: boolean;
+  allowDuplicate?: boolean;
+  allowDuplicateRepost?: boolean;
+  confirmRepost?: boolean;
+  confirmedRepost?: boolean;
+  intentionalRepost?: boolean;
+  allowIntentionalRepost?: boolean;
+  confirmed?: boolean;
+  force?: boolean;
+  override?: boolean;
 }) {
   const db = getDb();
   const version = getGraphApiVersion();
@@ -1417,13 +1466,52 @@ export async function publishPostToMeta(params: {
     throw new Error(`Post status "${content.lifecycle_status}" cannot be published directly. Approve it first.`);
   }
 
-  // Content freshness guard: block publishing of near-duplicate content
+  // Content freshness guard (legacy): block publishing of near-duplicate content
   const freshness = db
     .prepare('SELECT max_similarity_score FROM content_freshness_index WHERE content_id = ?')
     .get(content.id) as { max_similarity_score?: number } | undefined;
   const similarity = Number(freshness?.max_similarity_score ?? 0);
   if (similarity >= 35) {
     throw new Error(`Content blocked: too similar to recent posts (${similarity}% overlap). Revise before publishing.`);
+  }
+
+  const allowConfirmedRepost = Boolean(
+    (params as any).allowCrossPageDuplicate ||
+    (params as any).allowRepost ||
+    (params as any).allowDuplicate ||
+    (params as any).allowDuplicateRepost ||
+    (params as any).confirmRepost ||
+    (params as any).confirmedRepost ||
+    (params as any).intentionalRepost ||
+    (params as any).allowIntentionalRepost ||
+    (params as any).confirmed ||
+    (params as any).force ||
+    (params as any).override
+  );
+
+  // Duplicate content guard: block publishing of exact/highly-similar/cross-page/scheduled duplicates
+  const dup = checkDuplicateContent({
+    workspaceId: params.workspaceId,
+    pageId: params.pageId,
+    contentId: content.id,
+    text: `${content.headline || ''} ${content.body_text || ''} ${parseJsonSafe<string[]>(content.hashtags_json, []).join(' ')}`,
+    scheduledFor: content.scheduled_for ?? null,
+    contentType: content.content_category || 'post',
+  });
+  if (!allowConfirmedRepost) {
+    if (dup.status === 'EXACT_DUPLICATE' || dup.status === 'SCHEDULED_DUPLICATE') {
+      throw new Error(`Content blocked: ${dup.reason}`);
+    }
+    if (dup.status === 'HIGHLY_SIMILAR' && dup.matchedPageId === params.pageId) {
+      throw new Error(`Content blocked: ${dup.reason}`);
+    }
+    // Cross-page / possible duplicates are warnings, not blocks, but require explicit confirmation via status
+    if (dup.status === 'CROSS_PAGE_DUPLICATE') {
+      // allow if caller explicitly confirmed (params.allowCrossPageDuplicate)
+      if (!(params as any).allowCrossPageDuplicate) {
+        throw new Error(`Cross-Page duplicate warning: ${dup.reason} (pass allowCrossPageDuplicate to proceed)`);
+      }
+    }
   }
 
   // Validate selected media (if any) before any publish attempt
@@ -1433,9 +1521,8 @@ export async function publishPostToMeta(params: {
   if (selectedMedia?.media_url) {
     const mediaUrl = selectedMedia.media_url;
     if (mediaUrl.startsWith('/api/media/')) {
-      const filename = mediaUrl.replace('/api/media/', '');
-      const mediaPath = path.resolve(process.cwd(), 'data', 'media', filename);
-      if (!filename || !fs.existsSync(mediaPath)) {
+      const mediaPath = resolveMediaPath(mediaUrl);
+      if (!mediaPath || !fs.existsSync(mediaPath)) {
         throw new Error('Selected media file is missing or invalid.');
       }
     } else {
@@ -1453,7 +1540,6 @@ export async function publishPostToMeta(params: {
   db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHING', updated_at = datetime('now') WHERE id = ?").run(
     content.id
   );
-  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
 
   const hashtags = parseJsonSafe<string[]>(content.hashtags_json, []);
   const fullMessage = [
@@ -1469,7 +1555,7 @@ export async function publishPostToMeta(params: {
 
   const pubId = generateId('pub');
 
-  // Live Meta Graph API publication (supports text feed, photo posts with public HTTPS URL, and scheduled posts)
+  // Live Meta Graph API publication (supports text feed, photo posts, and scheduled posts)
   try {
     const pageToken = assertPagePermissionAndToken(page, 'pages_manage_posts');
 
@@ -1477,6 +1563,68 @@ export async function publishPostToMeta(params: {
       selectedMedia?.media_url && /^https:\/\//i.test(selectedMedia.media_url)
         ? selectedMedia.media_url
         : null;
+
+    // For locally stored media (/api/media/...) there is no public URL Meta can
+    // fetch, so upload the file bytes directly as an unpublished photo and
+    // attach it to the feed post via attached_media.
+    let attachedMediaFbid: string | null = null;
+    if (!publicImageUrl && selectedMedia?.media_url?.startsWith('/api/media/')) {
+      const mediaPath = resolveMediaPath(selectedMedia.media_url);
+      if (!mediaPath || !fs.existsSync(mediaPath)) {
+        throw new Error('Selected media file is missing or invalid.');
+      }
+      // Facebook does not accept SVG — rasterize to PNG via macOS `sips`.
+      let uploadPath = mediaPath;
+      let uploadFilename = path.basename(mediaPath);
+      let tempPng: string | null = null;
+      if (path.extname(mediaPath).toLowerCase() === '.svg') {
+        tempPng = path.join(MEDIA_DIR, `pub_${generateId()}.png`);
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            'sips',
+            ['-s', 'format', 'png', mediaPath, '--out', tempPng!],
+            (err) => (err ? reject(new Error('Could not convert SVG thumbnail to PNG for publishing')) : resolve())
+          );
+        });
+        uploadPath = tempPng;
+        uploadFilename = path.basename(tempPng);
+      }
+      const fileBytes = fs.readFileSync(uploadPath);
+      const ext = path.extname(uploadFilename).toLowerCase();
+      const mimeByExt: Record<string, string> = {
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+        '.gif': 'image/gif',
+      };
+      const uploadForm = new FormData();
+      uploadForm.append(
+        'source',
+        new Blob([fileBytes], { type: mimeByExt[ext] || 'image/jpeg' }),
+        uploadFilename
+      );
+      uploadForm.append('published', 'false');
+
+      const uploadResp = await fetch(
+        `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/photos`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${pageToken}` },
+          body: uploadForm,
+        }
+      );
+      const uploadData = (await uploadResp.json()) as {
+        id?: string;
+        error?: { message?: string; code?: number; error_subcode?: number };
+      };
+      if (!uploadResp.ok || !uploadData.id) {
+        if (tempPng) fs.rmSync(tempPng, { force: true });
+        throw classifyMetaGraphError(uploadResp.status, uploadData.error);
+      }
+      if (tempPng) fs.rmSync(tempPng, { force: true });
+      attachedMediaFbid = uploadData.id;
+    }
 
     const endpoint = publicImageUrl
       ? `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/photos`
@@ -1488,6 +1636,9 @@ export async function publishPostToMeta(params: {
       formParams.set('caption', fullMessage);
     } else {
       formParams.set('message', fullMessage);
+      if (attachedMediaFbid) {
+        formParams.set('attached_media', JSON.stringify([{ media_fbid: attachedMediaFbid }]));
+      }
     }
 
     if (params.scheduledPublishTimeUnix) {
@@ -1526,7 +1677,6 @@ export async function publishPostToMeta(params: {
           classified.message,
           page.id
         );
-        queueLocalChange({ workspaceId: params.workspaceId, tableName: 'facebook_pages', recordId: page.id, operation: 'UPDATE' });
       }
       throw classified;
     }
@@ -1552,20 +1702,14 @@ export async function publishPostToMeta(params: {
       db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHED', updated_at = datetime('now') WHERE id = ?").run(
         content.id
       );
-      queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
-
-      queueLocalChange({
-        workspaceId: params.workspaceId,
-        tableName: 'published_posts',
-        recordId: pubId,
-        operation: 'INSERT',
-      });
 
       db.exec('COMMIT;');
     } catch (err) {
       db.exec('ROLLBACK;');
       throw err;
     }
+
+    recordPublishingIdempotency({ jobId: pubId, key: idempotencyKey, status: 'PUBLISHED', externalPostId: publishedMetaId });
 
     logAuditEvent({
       workspaceId: params.workspaceId,
@@ -1575,6 +1719,20 @@ export async function publishPostToMeta(params: {
       resourceType: 'published_post',
       resourceId: pubId,
       details: { contentId: content.id, metaPostId: publishedMetaId },
+    });
+
+    recordActivity({
+      workspaceId: params.workspaceId,
+      eventType: 'POST_PUBLISHED',
+      source: 'facebook',
+      pageId: page.id,
+      relatedRecordId: pubId,
+      title: `Post published to ${page.page_name}`,
+      description: content.headline ? `"${String(content.headline).slice(0, 120)}"` : 'Facebook post published successfully.',
+      actorName: page.page_name,
+      metadata: { metaPostId: publishedMetaId, contentId: content.id },
+      status: 'SUCCESS',
+      idempotencyKey: `pub_${idempotencyKey}`,
     });
 
     return {
@@ -1592,17 +1750,23 @@ export async function publishPostToMeta(params: {
       ON CONFLICT(idempotency_key) DO UPDATE SET status = 'FAILED', attempts = attempts + 1, error_message = excluded.error_message`
     ).run(pubId, params.workspaceId, page.id, content.id, idempotencyKey, errMsg);
 
-    queueLocalChange({
-      workspaceId: params.workspaceId,
-      tableName: 'published_posts',
-      recordId: pubId,
-      operation: 'INSERT',
-    });
-
     db.prepare("UPDATE generated_content SET lifecycle_status = 'FAILED', updated_at = datetime('now') WHERE id = ?").run(
       content.id
     );
-    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
+
+    recordActivity({
+      workspaceId: params.workspaceId,
+      eventType: 'POST_FAILED',
+      source: 'facebook',
+      pageId: page.id,
+      relatedRecordId: content.id,
+      title: `Publishing failed for ${page.page_name}`,
+      description: errMsg.slice(0, 200),
+      actorName: page.page_name,
+      metadata: { contentId: content.id, error: errMsg.slice(0, 300) },
+      status: 'ERROR',
+      idempotencyKey: `pubfail_${idempotencyKey}_${Date.now()}`,
+    });
     throw err;
   }
 }
@@ -1837,7 +2001,6 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
         .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
         .get(page.id, post.id) as { id: string };
 
-      queueLocalChange({ workspaceId, tableName: 'conversations', recordId: convRow.id, operation: 'INSERT' });
       const commentId = generateId('cmt');
       const res = db
         .prepare(
@@ -1857,13 +2020,164 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
         );
       if (res.changes > 0) {
         syncedComments += 1;
-        queueLocalChange({ workspaceId, tableName: 'comments', recordId: commentId, operation: 'INSERT' });
       }
     }
   }
 
   db.prepare("UPDATE facebook_pages SET last_synced_at = datetime('now') WHERE id = ?").run(page.id);
   return { mode: 'LIVE_META', syncedComments };
+}
+
+/**
+ * Poll the Messenger API for Page DM threads and store them in the unified
+ * inbox (conversations + comments with channel='DM'). Requires the
+ * pages_messaging permission on the Page token.
+ */
+export async function syncPageMessengerFallback(workspaceId: string, pageId: string) {
+  const db = getDb();
+  const page = db
+    .prepare('SELECT * FROM facebook_pages WHERE id = ? AND workspace_id = ?')
+    .get(pageId, workspaceId) as Record<string, any> | undefined;
+  if (!page) throw new Error('Page not found');
+
+  const token = assertPagePermissionAndToken(page, 'pages_messaging');
+  const version = getGraphApiVersion();
+  const url =
+    `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/conversations` +
+    `?platform=messenger&fields=participants,messages.limit(25){message,from,created_time}&limit=25`;
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  } catch {
+    throw new MetaOAuthError('META_API_UNAVAILABLE', 'Meta Graph API unavailable during Messenger sync.', {
+      httpStatus: 503,
+      recoverableAction: 'retry',
+    });
+  }
+  const json = (await resp.json()) as {
+    data?: Array<{
+      id: string;
+      participants?: { data?: Array<{ id?: string; name?: string }> };
+      messages?: { data?: Array<{ id?: string; message?: string; from?: { id?: string; name?: string }; created_time?: string }> };
+    }>;
+    error?: { message?: string; code?: number; error_subcode?: number };
+  };
+  if (!resp.ok) {
+    // pages_messaging not granted yet — surface a clear message, don't fail hard
+    if (json.error?.code === 10 || /permission/i.test(json.error?.message || '')) {
+      return { mode: 'LIVE_META', syncedMessages: 0, skipped: 'pages_messaging permission not granted — reconnect Facebook to enable Messenger sync' };
+    }
+    throw classifyMetaGraphError(resp.status, json.error);
+  }
+
+  const pageMetaId = String(page.meta_page_id);
+  let syncedMessages = 0;
+
+  for (const thread of json.data ?? []) {
+    const participant = (thread.participants?.data ?? []).find((p) => p.id && p.id !== pageMetaId);
+    const psid = participant?.id ?? null;
+    const threadKey = `dm_${thread.id}`;
+
+    const convId = generateId('cnv');
+    db.prepare(
+      `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id, last_message_at)
+       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET
+         participant_name = excluded.participant_name,
+         participant_meta_id = COALESCE(excluded.participant_meta_id, participant_meta_id),
+         last_message_at = datetime('now')`
+    ).run(
+      convId,
+      workspaceId,
+      page.id,
+      threadKey,
+      participant?.name || 'Messenger User',
+      psid
+    );
+
+    const convRow = db
+      .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
+      .get(page.id, threadKey) as { id: string };
+
+    for (const m of thread.messages?.data ?? []) {
+      if (!m.id || !m.message) continue;
+      const fromPage = m.from?.id === pageMetaId;
+      const commentId = generateId('cmt');
+      const res = db
+        .prepare(
+          `INSERT OR IGNORE INTO comments (
+            id, workspace_id, page_id, conversation_id, meta_comment_id,
+            author_name, author_meta_id, message, channel, needs_reply, received_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DM', ?, ?)`
+        )
+        .run(
+          commentId,
+          workspaceId,
+          page.id,
+          convRow.id,
+          `dm_${m.id}`,
+          fromPage ? 'Page (You)' : m.from?.name || 'Messenger User',
+          m.from?.id || null,
+          m.message,
+          fromPage ? 0 : 1,
+          m.created_time || new Date().toISOString()
+        );
+      if (res.changes > 0) syncedMessages += 1;
+    }
+  }
+
+  db.prepare("UPDATE facebook_pages SET last_synced_at = datetime('now') WHERE id = ?").run(page.id);
+  return { mode: 'LIVE_META', syncedMessages };
+}
+
+/**
+ * Send a Messenger DM reply via the Send API.
+ */
+export async function sendMessengerReply(params: {
+  pageId: string;
+  recipientPsid: string;
+  message: string;
+}): Promise<{ metaReplyId: string | null }> {
+  const db = getDb();
+  const page = db
+    .prepare('SELECT * FROM facebook_pages WHERE id = ?')
+    .get(params.pageId) as Record<string, any> | undefined;
+  if (!page) throw new Error('Page not found');
+
+  const token = assertPagePermissionAndToken(page, 'pages_messaging');
+  const version = getGraphApiVersion();
+  const formParams = new URLSearchParams();
+  formParams.set('recipient', JSON.stringify({ id: params.recipientPsid }));
+  formParams.set('message', JSON.stringify({ text: params.message }));
+
+  let resp: Response;
+  try {
+    resp = await fetch(
+      `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: `Bearer ${token}`,
+        },
+        body: formParams.toString(),
+      }
+    );
+  } catch {
+    throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while sending Messenger reply.', {
+      httpStatus: 503,
+      recoverableAction: 'retry',
+    });
+  }
+  const data = (await resp.json()) as {
+    message_id?: string;
+    error?: { message?: string; code?: number; error_subcode?: number };
+  };
+  if (!resp.ok) {
+    throw classifyMetaGraphError(resp.status, data.error);
+  }
+  return { metaReplyId: data.message_id ?? null };
 }
 
 export async function importPageHistoricalPosts(workspaceId: string, pageId: string) {

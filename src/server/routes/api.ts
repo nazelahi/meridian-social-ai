@@ -1,8 +1,8 @@
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDb, backupDatabase } from '../db/database.ts';
-import { queueLocalChange } from '../db/supabaseSync.ts';
 import {
   assertPageInWorkspace,
   AuthedRequest,
@@ -13,8 +13,16 @@ import {
   requireRole,
 } from '../middleware/auth.ts';
 import { logAuditEvent, parseJsonSafe } from '../middleware/security.ts';
+import { MEDIA_DIR, ensureMediaDir } from '../mediaStore.ts';
 import { aiOrchestrator } from '../ai/orchestrator.ts';
 import { countWords } from '../ai/agents/contentAgent.ts';
+import { generateWeeklyCalendar, buildAudienceSnapshot } from '../ai/calendarAndAudience.ts';
+import { createBackup, listBackups, verifyBackup, restoreBackup, maybeAutoBackup } from '../services/backupService.ts';
+import { recordActivity, markActivityRead, markAllActivitiesRead, dismissActivity } from '../services/activityService.ts';
+import { generateDailyBriefing, listBriefings } from '../ai/dailyBriefing.ts';
+import { buildGrowthForecast, listGrowthForecasts } from '../ai/growthPredictor.ts';
+import { addListeningKeyword, removeListeningKeyword, listListeningKeywords, listListeningHits, runSocialListeningScan } from '../ai/socialListening.ts';
+import { analyzeBrandProfile, applyBrandProfileProposal } from '../ai/brandBrain.ts';
 import {
   buildMetaOAuthUrl,
   checkConnectionsExpiry,
@@ -28,6 +36,8 @@ import {
   MetaOAuthError,
   publishPostToMeta,
   refreshLivePageMetadataAndPermissions,
+  sendMessengerReply,
+  summarizeScopeCoverage,
   syncLivePageInsights,
 } from '../meta/metaClient.ts';
 import { cancelJob, enqueueJob, retryJob } from '../jobs/jobQueue.ts';
@@ -37,6 +47,7 @@ import { LEAD_CATEGORIES, META_PERMISSION_SPECS, WorkspaceRole } from '../../sha
 import { createStage2Router } from './stage2Api.ts';
 import { checkAndIndexContentFreshness } from '../ai/stage2/knowledgeAndFreshness.ts';
 import { recordLearningFeedback } from '../ai/stage2/learningAndAnalytics.ts';
+import { checkDuplicateContent } from '../services/duplicateDetection.ts';
 import {
   deletePersonalGeminiConfig,
   deleteWorkspaceGeminiConfig,
@@ -48,6 +59,12 @@ import {
   upsertWorkspaceGeminiConfig,
   validateSupportedGeminiModel,
 } from '../ai/byokService.ts';
+import {
+  getLocalAIConfig,
+  AppleFoundationProvider,
+} from '../ai/foundationProvider.ts';
+import { getAppleIntelligenceStatus } from '../ai/foundationClient.ts';
+import { AGENT_NAMES } from '../../shared/types.ts';
 
 export function createApiRouter() {
   const router = express.Router();
@@ -258,6 +275,103 @@ export function createApiRouter() {
       )
       .all(wid);
 
+    // Top performing published posts (metrics from imported FB post insights when available)
+    const topPosts = db
+      .prepare(
+        `SELECT pp.id, pp.published_at, pp.meta_post_id, pp.permalink_url, pp.content_id,
+                gc.headline, gc.content_category, gc.page_id, fp.page_name,
+                COALESCE(hp.likes_count,0) likes, COALESCE(hp.comments_count,0) comments,
+                COALESCE(hp.shares_count,0) shares
+         FROM published_posts pp
+         JOIN facebook_pages fp ON fp.id = pp.page_id
+         LEFT JOIN generated_content gc ON gc.id = pp.content_id
+         LEFT JOIN facebook_page_historical_posts hp ON hp.meta_post_id = pp.meta_post_id AND hp.workspace_id = pp.workspace_id
+         WHERE pp.workspace_id = ? AND pp.status = 'PUBLISHED'
+         ORDER BY (COALESCE(hp.likes_count,0) + COALESCE(hp.comments_count,0)*3 + COALESCE(hp.shares_count,0)*5) DESC, pp.published_at DESC
+         LIMIT 5`
+      )
+      .all(wid);
+
+    // Upcoming scheduled posts — generated_content rows with a future scheduled_for
+    const upcomingSchedule = db
+      .prepare(
+        `SELECT gc.id, gc.scheduled_for as scheduled_at, gc.content_category, gc.requires_approval,
+                gc.lifecycle_status, gc.headline, fp.page_name, fp.id as page_id
+         FROM generated_content gc
+         JOIN facebook_pages fp ON fp.id = gc.page_id
+         WHERE gc.workspace_id = ? AND gc.scheduled_for IS NOT NULL AND gc.scheduled_for > datetime('now')
+           AND gc.lifecycle_status NOT IN ('PUBLISHED','CANCELLED','REJECTED')
+         ORDER BY gc.scheduled_for ASC LIMIT 8`
+      )
+      .all(wid);
+
+    // Detailed action items — unified work queue
+    const pendingComments = db
+      .prepare(
+        `SELECT COUNT(*) as count FROM comments c
+         JOIN facebook_pages fp ON fp.id = c.page_id
+         WHERE c.workspace_id = ? AND (c.reply_status IS NULL OR c.reply_status != 'REPLIED')`
+      )
+      .get(wid) as { count: number };
+    const newLeadsCount = db
+      .prepare(
+        `SELECT COUNT(*) as count FROM leads WHERE workspace_id = ? AND status = 'NEW'`
+      )
+      .get(wid) as { count: number };
+    const failedJobsToday = db
+      .prepare(
+        `SELECT COUNT(*) as count FROM background_jobs WHERE workspace_id = ? AND status = 'FAILED'
+           AND date(created_at) = date('now')`
+      )
+      .get(wid) as { count: number };
+    const expiringTokens = db
+      .prepare(
+        `SELECT COUNT(*) as count FROM facebook_connections
+         WHERE workspace_id = ? AND status = 'CONNECTED'
+           AND token_expires_at IS NOT NULL
+           AND datetime(token_expires_at) < datetime('now', '+7 days')`
+      )
+      .get(wid) as { count: number };
+
+    // Deterministic marketing insights from real data only
+    const insights: Array<{ type: string; text: string; severity: 'info' | 'warning' | 'critical' }> = [];
+    const pubToday = Number((db.prepare(
+      `SELECT COUNT(*) c FROM published_posts WHERE workspace_id = ? AND date(published_at) = date('now') AND status = 'PUBLISHED'`
+    ).get(wid) as { c: number }).c);
+    if (pubToday === 0) {
+      insights.push({ type: 'attention', text: 'No posts published today — your content queue may need attention.', severity: 'warning' });
+    } else {
+      insights.push({ type: 'positive', text: `${pubToday} post${pubToday === 1 ? '' : 's'} published today across your Pages.`, severity: 'info' });
+    }
+    if (Number(awaitingApproval) > 0) {
+      insights.push({ type: 'action', text: `${awaitingApproval} post${awaitingApproval === 1 ? '' : 's'} awaiting your approval in the queue.`, severity: 'warning' });
+    }
+    if (pendingComments.count > 0) {
+      insights.push({ type: 'action', text: `${pendingComments.count} comment${pendingComments.count === 1 ? '' : 's'} awaiting a reply — unanswered comments reduce reach.`, severity: 'info' });
+    }
+    if (newLeadsCount.count > 0) {
+      insights.push({ type: 'opportunity', text: `${newLeadsCount.count} new lead${newLeadsCount.count === 1 ? '' : 's'} detected — review them before they go cold.`, severity: 'info' });
+    }
+    if (failedJobsToday.count > 0) {
+      insights.push({ type: 'problem', text: `${failedJobsToday.count} automation job${failedJobsToday.count === 1 ? '' : 's'} failed today — check the Automation Center.`, severity: 'critical' });
+    }
+    if (expiringTokens.count > 0) {
+      insights.push({ type: 'problem', text: `${expiringTokens.count} Facebook connection${expiringTokens.count === 1 ? '' : 's'} expiring within 7 days — reconnect to avoid publishing interruptions.`, severity: 'critical' });
+    }
+    if (escalatedConversations.length > 0) {
+      insights.push({ type: 'problem', text: `${escalatedConversations.length} conversation${escalatedConversations.length === 1 ? '' : 's'} escalated — human response required.`, severity: 'critical' });
+    }
+    // Trend insight from engagement series
+    if (engagementSeries.length >= 4) {
+      const recent = engagementSeries.slice(-3).reduce((s: number, r: any) => s + Number(r.engagement || 0), 0);
+      const prior = engagementSeries.slice(0, -3).reduce((s: number, r: any) => s + Number(r.engagement || 0), 0);
+      if (prior > 0 && recent > prior * 1.2) {
+        insights.push({ type: 'positive', text: 'Engagement is trending up — your recent content is resonating with audiences.', severity: 'info' });
+      } else if (prior > 0 && recent < prior * 0.7) {
+        insights.push({ type: 'warning', text: 'Engagement is declining vs earlier period — review content strategy in the Lab.', severity: 'warning' });
+      }
+    }
+
     res.json({
       kpis: {
         connectedPages,
@@ -284,6 +398,16 @@ export function createApiRouter() {
       engagementSeries,
       recentApprovals,
       escalatedConversations,
+      topPosts,
+      upcomingSchedule,
+      actionItems: {
+        pendingComments: pendingComments.count,
+        newLeads: newLeadsCount.count,
+        failedJobsToday: failedJobsToday.count,
+        expiringTokens: expiringTokens.count,
+      },
+      insights,
+      generatedAt: new Date().toISOString(),
     });
   });
 
@@ -297,6 +421,7 @@ export function createApiRouter() {
                 fp.granted_tasks_json, fp.connection_status, fp.health_score,
                 fp.is_enabled, fp.auto_publish_enabled, fp.auto_reply_enabled,
                 fp.research_enabled, fp.lead_capture_enabled, fp.emergency_paused,
+                fp.engagement_comment_mode, fp.engagement_messenger_mode,
                 fp.last_error, fp.last_synced_at, fp.created_at, fp.updated_at,
                 pip.niche, pip.preferred_language, pip.brand_voice, pip.posting_frequency_per_day
          FROM facebook_pages fp
@@ -330,8 +455,19 @@ export function createApiRouter() {
   router.patch('/pages/:pageId', requireRole('editor'), (req: AuthedRequest, res) => {
     try {
       const page = assertPageInWorkspace(req.auth!.workspaceId, String(req.params.pageId));
-      const { autoPublishEnabled, autoReplyEnabled, researchEnabled, leadCaptureEnabled, emergencyPaused, isEnabled, autopilotEnabled, autopilotCapabilities } = req.body ?? {};
+      const { autoPublishEnabled, autoReplyEnabled, researchEnabled, leadCaptureEnabled, emergencyPaused, isEnabled, autopilotEnabled, autopilotCapabilities, engagementCommentMode, engagementMessengerMode } = req.body ?? {};
       const db = getDb();
+      const validMode = (v: any) => (v === undefined ? null : ['MANUAL', 'HYBRID', 'AUTOMATIC'].includes(String(v)) ? String(v) : undefined);
+      const commentMode = validMode(engagementCommentMode);
+      const messengerMode = validMode(engagementMessengerMode);
+      if (engagementCommentMode !== undefined && commentMode === undefined) {
+        res.status(400).json({ error: 'engagementCommentMode must be MANUAL, HYBRID, or AUTOMATIC' });
+        return;
+      }
+      if (engagementMessengerMode !== undefined && messengerMode === undefined) {
+        res.status(400).json({ error: 'engagementMessengerMode must be MANUAL, HYBRID, or AUTOMATIC' });
+        return;
+      }
       db.prepare(
         `UPDATE facebook_pages SET
           auto_publish_enabled = COALESCE(?, auto_publish_enabled),
@@ -342,6 +478,8 @@ export function createApiRouter() {
           is_enabled = COALESCE(?, is_enabled),
           autopilot_enabled = COALESCE(?, autopilot_enabled),
           autopilot_capabilities_json = COALESCE(?, autopilot_capabilities_json),
+          engagement_comment_mode = COALESCE(?, engagement_comment_mode),
+          engagement_messenger_mode = COALESCE(?, engagement_messenger_mode),
           updated_at = datetime('now')
          WHERE id = ? AND workspace_id = ?`
       ).run(
@@ -353,6 +491,8 @@ export function createApiRouter() {
         isEnabled === undefined ? null : isEnabled ? 1 : 0,
         autopilotEnabled === undefined ? null : autopilotEnabled ? 1 : 0,
         autopilotCapabilities === undefined ? null : JSON.stringify(autopilotCapabilities),
+        commentMode ?? null,
+        messengerMode ?? null,
         page.id,
         req.auth!.workspaceId
       );
@@ -394,6 +534,12 @@ export function createApiRouter() {
         defaultAspectRatio,
         timezone,
         preferredHours,
+        businessDescription,
+        productsServices,
+        brandPersonality,
+        forbiddenPhrases,
+        preferredHashtags,
+        competitorRefs,
       } = req.body ?? {};
 
       db.prepare(
@@ -410,6 +556,12 @@ export function createApiRouter() {
           posting_frequency_per_day = COALESCE(?, posting_frequency_per_day),
           target_word_count_min = COALESCE(?, target_word_count_min),
           target_word_count_max = COALESCE(?, target_word_count_max),
+          business_description = COALESCE(?, business_description),
+          products_services_json = COALESCE(?, products_services_json),
+          brand_personality = COALESCE(?, brand_personality),
+          forbidden_phrases_json = COALESCE(?, forbidden_phrases_json),
+          preferred_hashtags_json = COALESCE(?, preferred_hashtags_json),
+          competitor_refs_json = COALESCE(?, competitor_refs_json),
           updated_at = datetime('now')
          WHERE page_id = ? AND workspace_id = ?`
       ).run(
@@ -425,6 +577,12 @@ export function createApiRouter() {
         postingFrequencyPerDay !== undefined ? Number(postingFrequencyPerDay) : null,
         targetWordCountMin !== undefined ? Number(targetWordCountMin) : null,
         targetWordCountMax !== undefined ? Number(targetWordCountMax) : null,
+        businessDescription ?? null,
+        Array.isArray(productsServices) ? JSON.stringify(productsServices) : null,
+        brandPersonality ?? null,
+        Array.isArray(forbiddenPhrases) ? JSON.stringify(forbiddenPhrases) : null,
+        Array.isArray(preferredHashtags) ? JSON.stringify(preferredHashtags) : null,
+        Array.isArray(competitorRefs) ? JSON.stringify(competitorRefs) : null,
         page.id,
         req.auth!.workspaceId
       );
@@ -464,6 +622,115 @@ export function createApiRouter() {
       res.json({ updated: true });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
+    }
+  });
+
+  // ---- Content Calendar (Phase B) ----
+  router.get('/pages/:pageId/calendar', (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const days = Math.min(Number(req.query.days) || 14, 60);
+      const from = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+      const to = new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+      const page = db.prepare('SELECT id FROM facebook_pages WHERE id = ? AND workspace_id = ?')
+        .get(req.params.pageId, req.auth!.workspaceId);
+      if (!page) return res.status(404).json({ error: 'Page not found' });
+      const entries = db.prepare(
+        `SELECT * FROM content_calendar_entries
+         WHERE page_id = ? AND entry_date >= ? AND entry_date <= ?
+         ORDER BY entry_date ASC, created_at ASC`
+      ).all(req.params.pageId, from, to);
+      res.json({ entries });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/pages/:pageId/calendar', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const { entryDate, category, topic, objective, hook } = req.body ?? {};
+      if (!entryDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(entryDate))) {
+        return res.status(400).json({ error: 'entryDate (YYYY-MM-DD) required' });
+      }
+      const page = db.prepare('SELECT id FROM facebook_pages WHERE id = ? AND workspace_id = ?')
+        .get(req.params.pageId, req.auth!.workspaceId);
+      if (!page) return res.status(404).json({ error: 'Page not found' });
+      const id = randomUUID();
+      db.prepare(
+        `INSERT INTO content_calendar_entries (id, workspace_id, page_id, entry_date, category, topic, objective, hook, status, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PLANNED', 'USER')`
+      ).run(id, req.auth!.workspaceId, req.params.pageId, entryDate, String(category || 'educational'),
+        String(topic || ''), String(objective || ''), String(hook || ''));
+      res.status(201).json({ id });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.patch('/calendar/:entryId', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const entry = db.prepare(
+        `SELECT id FROM content_calendar_entries WHERE id = ? AND workspace_id = ?`
+      ).get(req.params.entryId, req.auth!.workspaceId);
+      if (!entry) return res.status(404).json({ error: 'Entry not found' });
+      const { entryDate, category, topic, objective, hook, status } = req.body ?? {};
+      const validStatus = ['PLANNED', 'APPROVED', 'PUBLISHED', 'SKIPPED', 'PAUSED'];
+      db.prepare(
+        `UPDATE content_calendar_entries SET
+           entry_date = COALESCE(?, entry_date),
+           category = COALESCE(?, category),
+           topic = COALESCE(?, topic),
+           objective = COALESCE(?, objective),
+           hook = COALESCE(?, hook),
+           status = COALESCE(?, status),
+           updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        entryDate ?? null, category ?? null, topic ?? null, objective ?? null, hook ?? null,
+        status && validStatus.includes(status) ? status : null,
+        req.params.entryId
+      );
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/pages/:pageId/calendar/generate', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const { weekStart } = req.body ?? {};
+      const ws = String(weekStart || new Date().toISOString().slice(0, 10));
+      const count = await generateWeeklyCalendar(req.auth!.workspaceId, req.params.pageId, ws);
+      res.json({ entries: count });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  // ---- Audience Intelligence (Phase B) ----
+  router.get('/pages/:pageId/audience', (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const page = db.prepare('SELECT id FROM facebook_pages WHERE id = ? AND workspace_id = ?')
+        .get(req.params.pageId, req.auth!.workspaceId);
+      if (!page) return res.status(404).json({ error: 'Page not found' });
+      const snapshots = db.prepare(
+        `SELECT * FROM audience_snapshots WHERE page_id = ? ORDER BY created_at DESC LIMIT 12`
+      ).all(req.params.pageId);
+      res.json({ snapshots });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/pages/:pageId/audience/analyze', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const snapshotId = buildAudienceSnapshot(req.auth!.workspaceId, req.params.pageId);
+      res.json({ snapshotId });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
     }
   });
 
@@ -639,6 +906,30 @@ export function createApiRouter() {
       req.auth!.workspaceId
     );
     res.json({ deleted: true });
+  });
+
+  router.post('/research/sources/:sourceId/test', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const src = getDb()
+        .prepare('SELECT id, url FROM research_sources WHERE id = ? AND workspace_id = ?')
+        .get(String(req.params.sourceId), req.auth!.workspaceId) as { id: string; url: string | null } | undefined;
+      if (!src) return res.status(404).json({ error: 'Source not found' });
+      if (!src.url) return res.status(400).json({ error: 'Source has no URL to test' });
+      validateExternalUrl(src.url);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const head = await fetch(src.url, { method: 'GET', redirect: 'follow', signal: ctrl.signal, headers: { 'User-Agent': 'MeridianSocialAI/1.0' } });
+        const contentType = head.headers.get('content-type') || '';
+        const ok = head.ok && /xml|rss|atom|html|text|json/i.test(contentType);
+        res.json({ ok, status: head.status, contentType, bytes: Number(head.headers.get('content-length') || 0) || null });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Feed test failed';
+      res.status(200).json({ ok: false, error: msg });
+    }
   });
 
   router.post('/research/run', requireRole('editor'), async (req: AuthedRequest, res) => {
@@ -828,7 +1119,6 @@ export function createApiRouter() {
         req.auth!.workspaceId
       );
 
-      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
 
       db.prepare(
         `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
@@ -912,10 +1202,9 @@ export function createApiRouter() {
         'image/svg+xml': 'svg',
       };
       const ext = extMap[String(mimeType)];
-      const mediaDir = path.resolve(process.cwd(), 'data', 'media');
-      fs.mkdirSync(mediaDir, { recursive: true });
+      ensureMediaDir();
       const filename = `upload_${generateId()}.${ext}`;
-      fs.writeFileSync(path.join(mediaDir, filename), buf);
+      fs.writeFileSync(path.join(MEDIA_DIR, filename), buf);
 
       const db = getDb();
       const assetId = generateId('ast');
@@ -971,7 +1260,6 @@ export function createApiRouter() {
        WHERE id = ?`
     ).run(nextStatus, scheduledFor || null, content.id);
 
-    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
 
     db.prepare(
       `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
@@ -1011,7 +1299,6 @@ export function createApiRouter() {
     db.prepare("UPDATE generated_content SET lifecycle_status = 'REJECTED', updated_at = datetime('now') WHERE id = ?").run(
       content.id
     );
-    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
     db.prepare(
       `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
        VALUES (?, ?, ?, ?, 'REJECTED', ?)`
@@ -1033,7 +1320,6 @@ export function createApiRouter() {
     db.prepare(
       "UPDATE generated_content SET lifecycle_status = 'CANCELLED', updated_at = datetime('now') WHERE id = ? AND workspace_id = ?"
     ).run(String(req.params.contentId), req.auth!.workspaceId);
-    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: String(req.params.contentId), operation: 'UPDATE' });
     res.json({ status: 'CANCELLED' });
   });
 
@@ -1051,12 +1337,30 @@ export function createApiRouter() {
       res.status(404).json({ error: 'Content not found' });
       return;
     }
+    // Duplicate guard at scheduling time
+    const media = db.prepare('SELECT media_url FROM generated_media WHERE content_id = ? AND is_selected = 1 LIMIT 1').get(content.id) as { media_url?: string } | undefined;
+    const dup = checkDuplicateContent({
+      workspaceId: req.auth!.workspaceId,
+      pageId: content.page_id,
+      contentId: content.id,
+      text: `${content.headline || ''} ${content.body_text || ''} ${parseJsonSafe<string[]>(content.hashtags_json, []).join(' ')}`,
+      mediaUrl: media?.media_url ?? null,
+      scheduledFor: String(scheduledFor),
+      contentType: content.content_category || 'post',
+    });
+    if (dup.status === 'EXACT_DUPLICATE' || dup.status === 'SCHEDULED_DUPLICATE') {
+      res.status(400).json({ error: `Content blocked: ${dup.reason}` });
+      return;
+    }
+    if (dup.status === 'HIGHLY_SIMILAR' && dup.matchedPageId === content.page_id) {
+      res.status(400).json({ error: `Content blocked: ${dup.reason}` });
+      return;
+    }
     db.prepare(
       `UPDATE generated_content
        SET lifecycle_status = 'SCHEDULED', scheduled_for = ?, updated_at = datetime('now')
        WHERE id = ?`
     ).run(String(scheduledFor), content.id);
-    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
     res.json({ status: 'SCHEDULED', scheduledFor });
   });
 
@@ -1072,7 +1376,6 @@ export function createApiRouter() {
       }
       if (content.lifecycle_status === 'DRAFT' || content.lifecycle_status === 'REVIEW') {
         db.prepare("UPDATE generated_content SET lifecycle_status = 'APPROVED' WHERE id = ?").run(content.id);
-        queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'generated_content', recordId: content.id, operation: 'UPDATE' });
       }
       const result = await publishPostToMeta({
         workspaceId: req.auth!.workspaceId,
@@ -1125,18 +1428,33 @@ export function createApiRouter() {
     sql += ' ORDER BY c.last_message_at DESC LIMIT 50';
 
     const conversations = db.prepare(sql).all(...args) as Array<Record<string, any>>;
-    const enriched = conversations.map((conv) => {
-      const comments = db
+
+    // Single query for all messages across the returned conversations
+    // (avoids N+1 — was one query per conversation).
+    const convIds = conversations.map((c) => c.id);
+    const messagesByConv = new Map<string, Array<Record<string, any>>>();
+    if (convIds.length > 0) {
+      const placeholders = convIds.map(() => '?').join(',');
+      const allMessages = db
         .prepare(
           `SELECT cm.*, ar.reply_text, ar.reply_mode, ar.status as ai_reply_status, ar.sent_at
            FROM comments cm
            LEFT JOIN ai_replies ar ON ar.comment_id = cm.id
-           WHERE cm.conversation_id = ?
+           WHERE cm.conversation_id IN (${placeholders})
            ORDER BY cm.received_at ASC`
         )
-        .all(conv.id);
-      return { ...conv, messages: comments };
-    });
+        .all(...convIds) as Array<Record<string, any>>;
+      for (const m of allMessages) {
+        const key = String(m.conversation_id);
+        if (!messagesByConv.has(key)) messagesByConv.set(key, []);
+        messagesByConv.get(key)!.push(m);
+      }
+    }
+
+    const enriched = conversations.map((conv) => ({
+      ...conv,
+      messages: messagesByConv.get(String(conv.id)) ?? [],
+    }));
 
     res.json({ conversations: enriched });
   });
@@ -1164,7 +1482,6 @@ export function createApiRouter() {
         .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
         .get(page.id, metaThreadId) as { id: string };
 
-      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'conversations', recordId: conv.id, operation: 'INSERT' });
 
       const commentId = generateId('cmt');
       const metaCommentId = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -1182,7 +1499,19 @@ export function createApiRouter() {
         String(message).trim()
       );
 
-      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'comments', recordId: commentId, operation: 'INSERT' });
+      recordActivity({
+        workspaceId: req.auth!.workspaceId,
+        eventType: 'COMMENT_RECEIVED',
+        source: 'facebook',
+        pageId: page.id,
+        relatedRecordId: commentId,
+        title: `New comment on ${page.page_name}`,
+        description: `${String(authorName || 'Customer')}: "${String(message).trim().slice(0, 140)}"`,
+        actorName: String(authorName || ''),
+        status: 'INFO',
+        idempotencyKey: `comment_${metaCommentId}`,
+      });
+
 
       const result = await aiOrchestrator.processIncomingComment(
         req.auth!.workspaceId,
@@ -1218,11 +1547,28 @@ export function createApiRouter() {
         return;
       }
 
-      const dispatch = await dispatchMetaCommentReply({
-        pageId: comment.page_id,
-        metaCommentId: comment.meta_comment_id,
-        message: String(replyText).trim(),
-      });
+      // Messenger DMs reply via the Send API; comments via the comments edge.
+      let dispatch: { metaReplyId: string | null; mode?: string };
+      if (comment.channel === 'DM') {
+        const conv = db
+          .prepare('SELECT participant_meta_id FROM conversations WHERE id = ?')
+          .get(comment.conversation_id) as { participant_meta_id?: string } | undefined;
+        if (!conv?.participant_meta_id) {
+          res.status(400).json({ error: 'Cannot reply: Messenger recipient ID missing for this thread' });
+          return;
+        }
+        dispatch = await sendMessengerReply({
+          pageId: comment.page_id,
+          recipientPsid: conv.participant_meta_id,
+          message: String(replyText).trim(),
+        });
+      } else {
+        dispatch = await dispatchMetaCommentReply({
+          pageId: comment.page_id,
+          metaCommentId: comment.meta_comment_id,
+          message: String(replyText).trim(),
+        });
+      }
 
       const replyId = generateId('rep');
       db.prepare(
@@ -1243,11 +1589,9 @@ export function createApiRouter() {
       );
 
       db.prepare("UPDATE comments SET reply_status = 'REPLIED' WHERE id = ?").run(comment.id);
-      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
       db.prepare("UPDATE conversations SET status = 'RESOLVED', last_message_at = datetime('now') WHERE id = ?").run(
         comment.conversation_id
       );
-      queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'conversations', recordId: comment.conversation_id, operation: 'UPDATE' });
 
       recordLearningFeedback({
         workspaceId: req.auth!.workspaceId,
@@ -1272,7 +1616,6 @@ export function createApiRouter() {
       String(req.params.conversationId),
       req.auth!.workspaceId
     );
-    queueLocalChange({ workspaceId: req.auth!.workspaceId, tableName: 'conversations', recordId: String(req.params.conversationId), operation: 'UPDATE' });
     res.json({ resolved: true });
   });
 
@@ -1370,7 +1713,7 @@ export function createApiRouter() {
       .prepare(
         `SELECT l.id, fp.page_name, l.lead_name, l.source_channel, l.lead_category, l.priority, l.status, l.customer_interest, l.follow_up_notes, l.last_interaction_at
          FROM leads l JOIN facebook_pages fp ON fp.id = l.page_id
-         WHERE l.workspace_id = ? ORDER BY l.created_at DESC`
+         WHERE l.workspace_id = ? ORDER BY l.created_at DESC LIMIT 5000`
       )
       .all(req.auth!.workspaceId) as Array<Record<string, any>>;
 
@@ -1550,6 +1893,39 @@ export function createApiRouter() {
   });
 
   // ---- AUTOMATION CENTER & BACKGROUND JOBS ----
+  // ---- Automation Health (Phase F) ----
+  router.get('/automation/health', (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      const stuck = db.prepare(
+        `SELECT id, job_type, page_id, attempts, locked_until, updated_at FROM background_jobs
+         WHERE workspace_id = ? AND status = 'RUNNING'
+           AND (locked_until IS NULL OR locked_until < ?)
+         ORDER BY updated_at ASC LIMIT 20`
+      ).all(req.auth!.workspaceId, now);
+      const failures = db.prepare(
+        `SELECT id, job_type, page_id, status, attempts, max_attempts, last_error, updated_at
+         FROM background_jobs
+         WHERE workspace_id = ? AND status IN ('FAILED', 'DEAD_LETTER')
+         ORDER BY updated_at DESC LIMIT 20`
+      ).all(req.auth!.workspaceId);
+      const byType = db.prepare(
+        `SELECT job_type, status, COUNT(*) AS n FROM background_jobs
+         WHERE workspace_id = ? AND created_at >= datetime('now', '-24 hours')
+         GROUP BY job_type, status`
+      ).all(req.auth!.workspaceId);
+      const nextRun = db.prepare(
+        `SELECT job_type, MIN(run_after) AS next_run FROM background_jobs
+         WHERE workspace_id = ? AND status IN ('PENDING', 'RETRY_PENDING')
+         GROUP BY job_type ORDER BY next_run ASC LIMIT 10`
+      ).all(req.auth!.workspaceId);
+      res.json({ stuck, failures, byType, nextRun });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
   router.get('/automation/overview', (req: AuthedRequest, res) => {
     const db = getDb();
     const controls = db.prepare('SELECT * FROM system_controls WHERE workspace_id = ?').get(req.auth!.workspaceId);
@@ -1667,11 +2043,12 @@ export function createApiRouter() {
     const origin = `${req.protocol}://${req.get('host')}`;
     const config = getMetaConfigStatus(origin);
     const connections = listWorkspaceMetaConnections(req.auth!.workspaceId, req.auth!.userId);
+    const scopeCoverage = summarizeScopeCoverage(connections);
     const webhooks = db
       .prepare('SELECT id, event_object, signature_valid, status, received_at, error_message FROM webhook_events ORDER BY received_at DESC LIMIT 20')
       .all();
 
-    res.json({ config, connections, webhooks });
+    res.json({ config, connections, scopeCoverage, webhooks });
   });
 
   const handleBuildAuthUrl = (req: AuthedRequest, res: express.Response) => {
@@ -1688,6 +2065,7 @@ export function createApiRouter() {
       const includeBusinessManagement = Boolean(
         req.body?.includeBusinessManagement ?? req.query.includeBusinessManagement === 'true'
       );
+      const preferClassicAuth = Boolean(req.body?.preferClassicAuth ?? req.query.preferClassicAuth === 'true');
 
       const origin = `${req.protocol}://${req.get('host')}`;
       const out = buildMetaOAuthUrl({
@@ -1697,6 +2075,7 @@ export function createApiRouter() {
         authType,
         reconnectConnectionId: reconnectConnectionId ? String(reconnectConnectionId) : undefined,
         includeBusinessManagement,
+        preferClassicAuth,
         origin,
       });
       res.json(out);
@@ -2019,6 +2398,75 @@ export function createApiRouter() {
     }
   });
 
+  // ---- APPLE INTELLIGENCE (ON-DEVICE) LOCAL AI ----
+  router.get('/settings/local-ai', async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const row = db
+        .prepare('SELECT local_ai_enabled, local_ai_agents_json, local_ai_mode, local_ai_cloud_fallback FROM workspaces WHERE id = ?')
+        .get(req.auth!.workspaceId) as
+        | { local_ai_enabled?: number; local_ai_agents_json?: string; local_ai_mode?: string; local_ai_cloud_fallback?: number }
+        | undefined;
+      const status = await getAppleIntelligenceStatus();
+      const config = getLocalAIConfig(req.auth!.workspaceId);
+      res.json({
+        enabled: Boolean(row?.local_ai_enabled),
+        mode: row?.local_ai_mode === 'primary' ? 'primary' : 'selected',
+        cloudFallback: row?.local_ai_cloud_fallback !== 0,
+        agentNames: config.agentNames,
+        availableAgents: AGENT_NAMES,
+        appleIntelligence: status,
+      });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.patch('/settings/local-ai', requireRole('admin'), (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const { enabled, agentNames, mode, cloudFallback } = req.body ?? {};
+      const validNames = new Set<string>(AGENT_NAMES);
+      const filtered = Array.isArray(agentNames)
+        ? agentNames.filter((a) => typeof a === 'string' && validNames.has(a))
+        : [];
+      const localMode = mode === 'primary' ? 'primary' : 'selected';
+      const fallback = cloudFallback === false ? 0 : 1;
+      db.prepare(
+        `UPDATE workspaces SET local_ai_enabled = ?, local_ai_agents_json = ?, local_ai_mode = ?, local_ai_cloud_fallback = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(enabled ? 1 : 0, JSON.stringify(filtered), localMode, fallback, req.auth!.workspaceId);
+      res.json({ enabled: Boolean(enabled), mode: localMode, cloudFallback: fallback === 1, agentNames: filtered });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/settings/local-ai/test', async (req: AuthedRequest, res) => {
+    try {
+      const status = await getAppleIntelligenceStatus(true);
+      if (!status.available) {
+        res.status(503).json({
+          ok: false,
+          error: status.reason || 'Apple Intelligence is not available on this Mac',
+        });
+        return;
+      }
+      const provider = new AppleFoundationProvider();
+      const result = await provider.generateStructured<string>({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        agentName: 'marketing_director',
+        systemInstruction: 'You are a test.',
+        prompt: 'Reply with exactly: ok',
+        timeoutMs: 60_000,
+      });
+      res.json({ ok: true, model: result.modelUsed, sample: result.text });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      res.status(503).json({ ok: false, error: message });
+    }
+  });
+
   router.patch('/settings/notifications', (req: AuthedRequest, res) => {
     const db = getDb();
     const {
@@ -2090,6 +2538,255 @@ export function createApiRouter() {
       res.status(201).json({ userId, email, role });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
+    }
+  });
+
+  // ---- Growth Predictor (Phase D) ----
+  router.get('/pages/:pageId/growth-forecast', (req: AuthedRequest, res) => {
+    try {
+      const history = listGrowthForecasts(req.auth!.workspaceId, req.params.pageId);
+      res.json({ forecasts: history });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/pages/:pageId/growth-forecast', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const horizon = Number(req.body?.horizonDays) || 30;
+      const forecast = buildGrowthForecast(req.auth!.workspaceId, req.params.pageId, horizon);
+      res.json({ forecast });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  // ---- Social Listening (Phase D) ----
+  router.get('/pages/:pageId/listening', (req: AuthedRequest, res) => {
+    try {
+      res.json({
+        keywords: listListeningKeywords(req.auth!.workspaceId, req.params.pageId),
+        hits: listListeningHits(req.auth!.workspaceId, req.params.pageId),
+      });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/pages/:pageId/listening/keywords', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const id = addListeningKeyword(req.auth!.workspaceId, req.params.pageId, String(req.body?.keyword || ''));
+      res.status(201).json({ id });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.delete('/listening/keywords/:keywordId', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const ok = removeListeningKeyword(req.auth!.workspaceId, req.params.keywordId);
+      res.status(ok ? 200 : 404).json({ ok });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/pages/:pageId/listening/scan', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const result = await runSocialListeningScan(req.auth!.workspaceId, req.params.pageId);
+      res.json(result);
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  // ---- Brand Brain auto-learning (Phase 1) ----
+  router.post('/pages/:pageId/brand-profile/analyze', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const proposal = await analyzeBrandProfile(req.auth!.workspaceId, req.params.pageId);
+      res.json({ proposal });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/pages/:pageId/brand-profile/apply', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const result = applyBrandProfileProposal(req.auth!.workspaceId, req.params.pageId);
+      res.json(result);
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  // ---- Daily Briefing (Phase E) ----
+  router.get('/briefings', (req: AuthedRequest, res) => {
+    try {
+      const pageId = typeof req.query.pageId === 'string' ? req.query.pageId : null;
+      res.json({ briefings: listBriefings(req.auth!.workspaceId, pageId) });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/briefings/generate', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const pageId = typeof req.body?.pageId === 'string' ? req.body.pageId : null;
+      const result = await generateDailyBriefing(req.auth!.workspaceId, pageId);
+      res.json(result);
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  // ---- macOS Background & Startup settings ----
+  router.get('/settings/macos', (req: AuthedRequest, res) => {
+    try {
+      const row = getDb()
+        .prepare('SELECT start_in_background, native_notifications, quiet_hours_start, quiet_hours_end FROM workspaces WHERE id = ?')
+        .get(req.auth!.workspaceId) as
+        | { start_in_background?: number; native_notifications?: number; quiet_hours_start?: string | null; quiet_hours_end?: string | null }
+        | undefined;
+      res.json({
+        startInBackground: Boolean(row?.start_in_background),
+        nativeNotifications: row?.native_notifications !== 0,
+        quietHoursStart: row?.quiet_hours_start || null,
+        quietHoursEnd: row?.quiet_hours_end || null,
+      });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.patch('/settings/macos', requireRole('admin'), (req: AuthedRequest, res) => {
+    try {
+      const { startInBackground, nativeNotifications, quietHoursStart, quietHoursEnd } = req.body ?? {};
+      const timeOk = (v: unknown) => v === undefined || v === null || v === '' || /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v));
+      if (!timeOk(quietHoursStart) || !timeOk(quietHoursEnd)) {
+        return res.status(400).json({ error: 'quietHoursStart/End must be HH:MM or empty' });
+      }
+      getDb()
+        .prepare(
+          `UPDATE workspaces SET
+             start_in_background = COALESCE(?, start_in_background),
+             native_notifications = COALESCE(?, native_notifications),
+             quiet_hours_start = COALESCE(?, quiet_hours_start),
+             quiet_hours_end = COALESCE(?, quiet_hours_end),
+             updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .run(
+          startInBackground === undefined ? null : startInBackground ? 1 : 0,
+          nativeNotifications === undefined ? null : nativeNotifications ? 1 : 0,
+          quietHoursStart === undefined ? null : quietHoursStart || null,
+          quietHoursEnd === undefined ? null : quietHoursEnd || null,
+          req.auth!.workspaceId
+        );
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  // ---- Unified Activity Center ----
+  router.get('/activity', (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const wid = req.auth!.workspaceId;
+      const type = req.query.type ? String(req.query.type) : null;
+      const pageId = req.query.pageId ? String(req.query.pageId) : null;
+      const unreadOnly = req.query.unread === '1';
+      const includeDismissed = req.query.includeDismissed === '1';
+      const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+
+      let sql = `
+        SELECT ae.*, fp.page_name
+        FROM activity_events ae
+        LEFT JOIN facebook_pages fp ON fp.id = ae.page_id
+        WHERE ae.workspace_id = ?
+      `;
+      const args: Array<string | number> = [wid];
+      if (type && type !== 'ALL') { sql += ' AND ae.event_type = ?'; args.push(type); }
+      if (pageId) { sql += ' AND ae.page_id = ?'; args.push(pageId); }
+      if (unreadOnly) { sql += ' AND ae.read_at IS NULL'; }
+      if (!includeDismissed) { sql += ' AND ae.dismissed_at IS NULL'; }
+      sql += ' ORDER BY ae.occurred_at DESC LIMIT ? OFFSET ?';
+      args.push(limit, offset);
+
+      const events = db.prepare(sql).all(...args);
+
+      const unreadCount = (
+        db.prepare(
+          `SELECT COUNT(*) as c FROM activity_events
+           WHERE workspace_id = ? AND read_at IS NULL AND dismissed_at IS NULL`
+        ).get(wid) as { c: number }
+      ).c;
+
+      const todayCounts = db
+        .prepare(
+          `SELECT event_type, COUNT(*) as c FROM activity_events
+           WHERE workspace_id = ? AND date(occurred_at) = date('now')
+           GROUP BY event_type`
+        )
+        .all(wid) as Array<{ event_type: string; c: number }>;
+
+      res.json({ events, unreadCount, todayCounts });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/activity/:id/read', (req: AuthedRequest, res) => {
+    res.json({ ok: markActivityRead(req.auth!.workspaceId, String(req.params.id)) });
+  });
+
+  router.post('/activity/read-all', (req: AuthedRequest, res) => {
+    res.json({ marked: markAllActivitiesRead(req.auth!.workspaceId) });
+  });
+
+  router.post('/activity/:id/dismiss', (req: AuthedRequest, res) => {
+    res.json({ ok: dismissActivity(req.auth!.workspaceId, String(req.params.id)) });
+  });
+
+  // ---- Backup Manager (Phase F) ----
+  router.get('/settings/backups', requireRole('owner'), (req: AuthedRequest, res) => {
+    try {
+      res.json({ backups: listBackups(req.auth!.workspaceId) });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/settings/backups', requireRole('owner'), (req: AuthedRequest, res) => {
+    try {
+      const backup = createBackup(req.auth!.workspaceId);
+      res.status(201).json({ backup });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/settings/backups/:id/verify', requireRole('owner'), (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const row = db.prepare(`SELECT file_path FROM backup_records WHERE id = ? AND workspace_id = ?`)
+        .get(req.params.id, req.auth!.workspaceId) as { file_path: string } | undefined;
+      if (!row) return res.status(404).json({ error: 'Backup not found' });
+      const result = verifyBackup(row.file_path);
+      db.prepare(`UPDATE backup_records SET integrity_ok = ? WHERE id = ?`).run(result.ok ? 1 : 0, req.params.id);
+      res.json(result);
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
+    }
+  });
+
+  router.post('/settings/backups/:id/restore', requireRole('owner'), (req: AuthedRequest, res) => {
+    try {
+      const result = restoreBackup(req.auth!.workspaceId, req.params.id);
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: unknown) {
+      sendRouteError(res, err, 500);
     }
   });
 

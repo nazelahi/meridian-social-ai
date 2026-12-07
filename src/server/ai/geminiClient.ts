@@ -13,6 +13,8 @@ import {
   updateConfigConnectionHealth,
   validateSupportedGeminiModel,
 } from './byokService.ts';
+import { getLocalAIConfig, AppleFoundationProvider } from './foundationProvider.ts';
+import { getAppleIntelligenceStatus } from './foundationClient.ts';
 
 export interface AIRequestOptions {
   workspaceId: string;
@@ -381,7 +383,49 @@ export class GeminiAIProvider implements AIProvider {
   }
 }
 
-let activeProvider: AIProvider = new GeminiAIProvider();
+/**
+ * Routes AI requests: when a workspace enables Apple Intelligence for an agent
+ * and the on-device model is available, those calls go to the Foundation Models
+ * sidecar instead of Gemini. Everything else uses the cloud provider.
+ */
+class RoutedAIProvider implements AIProvider {
+  private readonly cloud = new GeminiAIProvider();
+  private readonly local = new AppleFoundationProvider();
+  private localReady: Promise<boolean> | null = null;
+
+  private async isLocalReady(): Promise<boolean> {
+    if (!this.localReady) {
+      this.localReady = getAppleIntelligenceStatus()
+        .then((s) => s.available)
+        .catch(() => false);
+    }
+    return this.localReady;
+  }
+
+  async generateStructured<T>(options: AIRequestOptions): Promise<AIResponseResult<T>> {
+    const config = getLocalAIConfig(options.workspaceId);
+    const useLocal =
+      config.enabled &&
+      (config.mode === 'primary' || config.agentNames.includes(options.agentName)) &&
+      (await this.isLocalReady());
+    if (useLocal) {
+      try {
+        return await this.local.generateStructured<T>(options);
+      } catch (err) {
+        // Cloud fallback requires explicit user consent — never silently send
+        // Page data to an external provider.
+        if (!config.cloudFallback) throw err;
+        console.warn(
+          `[LocalAI] Falling back to Gemini for ${options.agentName}:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
+    return this.cloud.generateStructured<T>(options);
+  }
+}
+
+let activeProvider: AIProvider = new RoutedAIProvider();
 
 export function setAIProvider(provider: AIProvider): void {
   activeProvider = provider;

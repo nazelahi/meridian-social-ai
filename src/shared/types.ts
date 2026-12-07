@@ -45,11 +45,18 @@ export type JobType =
   | 'PUBLISHING_SCHEDULER'
   | 'WEBHOOK_PROCESSING'
   | 'COMMENT_PROCESSING'
+  | 'MESSENGER_SYNC'
   | 'LEAD_EXTRACTION'
   | 'ANALYTICS_SYNC'
   | 'WEEKLY_STRATEGY_REPORT'
   | 'TOKEN_EXPIRY_CHECK'
   | 'PROACTIVE_SCAN'
+  | 'WEEKLY_CALENDAR_GENERATION'
+  | 'AUDIENCE_ANALYSIS'
+  | 'COMPETITOR_ANALYSIS'
+  | 'DAILY_BRIEFING'
+  | 'SOCIAL_LISTENING_SCAN'
+  | 'BRAND_PROFILE_ANALYSIS'
   | 'WORKFLOW_EXECUTION';
 
 export type AgentName =
@@ -69,6 +76,25 @@ export type AgentName =
   | 'repurposing'
   | 'root_cause_analytics'
   | 'localization';
+
+export const AGENT_NAMES: AgentName[] = [
+  'research_intelligence',
+  'page_understanding',
+  'content_generation',
+  'thumbnail_media',
+  'publishing_policy',
+  'community_management',
+  'lead_intelligence',
+  'analytics',
+  'strategy_learning',
+  'marketing_director',
+  'campaign_planner',
+  'competitor_intelligence',
+  'experimentation',
+  'repurposing',
+  'root_cause_analytics',
+  'localization',
+];
 
 export type NavSection =
   | 'dashboard'
@@ -185,6 +211,15 @@ export const META_PERMISSION_SPECS: MetaPermissionSpec[] = [
     optionalForBusinessWorkflows: true,
     defaultRequested: false,
     enabledForFeature: 'Business Portfolio Asset Access',
+  },
+  {
+    scope: 'pages_messaging',
+    label: 'Manage Page Messages',
+    purpose: 'Read and reply to Facebook Page private messages (Messenger) in the unified inbox.',
+    requiresAppReview: true,
+    requiresBusinessVerification: false,
+    defaultRequested: true,
+    enabledForFeature: 'Messenger DM Inbox & Replies',
   },
   {
     scope: 'leads_retrieval',
@@ -344,7 +379,7 @@ export const LEAD_CATEGORIES: LeadCategory[] = [
 
 export type AIProviderType = 'gemini';
 
-export type AIKeyScope = 'personal' | 'workspace';
+export type AIKeyScope = 'personal' | 'workspace' | 'local';
 
 export type AIConnectionStatus =
   | 'NOT_CONFIGURED'

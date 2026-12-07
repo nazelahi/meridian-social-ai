@@ -47,16 +47,14 @@ export const ThemeSwitcher: React.FC = () => {
     }
   }, [theme]);
 
+  // Two explicit choices only — Dark ⇄ Light. Unset/'system' still follows
+  // macOS appearance until the user picks a side.
   const cycleTheme = () => {
-    setTheme((prev) => {
-      if (prev === 'dark') return 'light';
-      if (prev === 'light') return 'system';
-      return 'dark';
-    });
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
   const Icon = theme === 'dark' ? Moon : theme === 'light' ? Sun : Monitor;
-  const label = theme === 'dark' ? 'Dark' : theme === 'light' ? 'Light' : 'System';
+  const label = theme === 'dark' ? 'Dark' : theme === 'light' ? 'Light' : 'Auto';
 
   return (
     <button
@@ -67,7 +65,6 @@ export const ThemeSwitcher: React.FC = () => {
       className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer shrink-0"
     >
       <Icon className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
-      <span className="capitalize hidden sm:inline">{label}</span>
     </button>
   );
 };

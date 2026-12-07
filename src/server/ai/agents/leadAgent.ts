@@ -1,9 +1,9 @@
 import { Type } from '@google/genai';
 import { getDb } from '../../db/database.ts';
-import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { getAIProvider } from '../geminiClient.ts';
 import { generateId, wrapUntrustedData } from '../../security/crypto.ts';
 import { LEAD_CATEGORIES, LeadCategory, LeadPriority } from '../../../shared/types.ts';
+import { recordActivity } from '../../services/activityService.ts';
 
 interface LeadClassification {
   isValidLead: boolean;
@@ -160,12 +160,24 @@ Message: ${wrapUntrustedData('lead_message', params.message)}`,
        VALUES (?, ?, 'AI_UPDATE', ?)`
     ).run(generateId('lca'), existing.id, `Score ${leadScore}/100: ${data.followUpNote}`);
 
-    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'leads', recordId: existing.id, operation: 'UPDATE' });
 
     return { id: existing.id, category, priority, leadScore, attributionType, updated: true };
   }
 
   const leadId = generateId('lead');
+  recordActivity({
+    workspaceId: params.workspaceId,
+    eventType: 'LEAD',
+    source: 'ai',
+    pageId: params.pageId,
+    relatedRecordId: leadId,
+    title: `New lead detected: ${params.authorName || 'Facebook User'}`,
+    description: `${category} · score ${leadScore}/100`,
+    actorName: params.authorName || '',
+    metadata: { leadScore, category, priority },
+    status: leadScore >= 70 ? 'WARNING' : 'INFO',
+    idempotencyKey: `lead_${leadId}`,
+  });
   db.prepare(
     `INSERT INTO leads (
       id, workspace_id, page_id, conversation_id, lead_name, source_channel,
@@ -197,7 +209,6 @@ Message: ${wrapUntrustedData('lead_message', params.message)}`,
      VALUES (?, ?, 'AI_CAPTURED', ?)`
   ).run(generateId('lca'), leadId, `Score ${leadScore}/100 (${attributionType} attribution): ${data.followUpNote}`);
 
-  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'leads', recordId: leadId, operation: 'INSERT' });
 
   return { id: leadId, category, priority, leadScore, attributionType, updated: false };
 }

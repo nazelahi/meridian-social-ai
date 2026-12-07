@@ -56,7 +56,10 @@ export function getPlatformInfo(): PlatformInfo {
 /**
  * Send a notification natively on desktop or via browser Notification API on web.
  */
-export async function sendNotification(title: string, options?: { body?: string; icon?: string }): Promise<boolean> {
+export async function sendNotification(
+  title: string,
+  options?: { body?: string; icon?: string; view?: string }
+): Promise<boolean> {
   const info = getPlatformInfo();
 
   // 1. Try Tauri native notification plugin if available
@@ -100,7 +103,7 @@ export async function sendNotification(title: string, options?: { body?: string;
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent('meridian:inapp-alert', {
-        detail: { title, body: options?.body },
+        detail: { title, body: options?.body, view: options?.view },
       })
     );
   }

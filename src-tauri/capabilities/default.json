@@ -9,6 +9,7 @@
     "dialog:default",
     "notification:default",
     "deep-link:default",
-    "os:default"
+    "os:default",
+    "autostart:default"
   ]
 }

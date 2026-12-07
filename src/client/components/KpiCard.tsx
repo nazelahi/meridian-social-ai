@@ -105,7 +105,7 @@ const MiniSparkline: React.FC<{
   return (
     <svg
       viewBox={`0 0 ${width} ${height}`}
-      className="w-[68px] sm:w-[76px] h-[40px] shrink-0 overflow-visible"
+      className="w-[56px] sm:w-[64px] h-[32px] shrink-0 overflow-visible"
       aria-hidden="true"
     >
       <defs>
@@ -149,7 +149,7 @@ const MiniBarChart: React.FC<{
   return (
     <svg
       viewBox={`0 0 ${width} ${height}`}
-      className="w-[68px] sm:w-[76px] h-[40px] shrink-0"
+      className="w-[56px] sm:w-[64px] h-[32px] shrink-0"
       aria-hidden="true"
     >
       {vals.map((v, idx) => {
@@ -179,15 +179,15 @@ const MiniProgressRing: React.FC<{
   colorKey: 'cyan' | 'teal' | 'warning' | 'danger';
 }> = ({ pct, label, colorKey }) => {
   const clamped = Math.max(0, Math.min(100, Math.round(pct)));
-  const size = 50;
-  const r = 19;
+  const size = 40;
+  const r = 15;
   const c = 2 * Math.PI * r;
   const offset = c * (1 - clamped / 100);
   const palette = CHART_PALETTE[colorKey];
 
   return (
-    <div className="relative w-[50px] h-[50px] shrink-0 flex items-center justify-center">
-      <svg viewBox={`0 0 ${size} ${size}`} className="w-[50px] h-[50px] -rotate-90" aria-hidden="true">
+    <div className="relative w-[40px] h-[40px] shrink-0 flex items-center justify-center">
+      <svg viewBox={`0 0 ${size} ${size}`} className="w-[40px] h-[40px] -rotate-90" aria-hidden="true">
         <circle
           cx={size / 2}
           cy={size / 2}
@@ -224,7 +224,7 @@ const MiniProgressBar: React.FC<{
   const palette = CHART_PALETTE[colorKey];
 
   return (
-    <div className="w-[68px] sm:w-[78px] shrink-0 space-y-1.5">
+    <div className="w-[56px] sm:w-[66px] shrink-0 space-y-1">
       <div className="flex items-center justify-between text-[10px] font-mono tabular-nums">
         <span className="text-[var(--text-secondary)] truncate">{label ?? 'Progress'}</span>
         <span className="text-[var(--text-primary)] font-semibold">{clamped}%</span>
@@ -300,7 +300,7 @@ export const KpiCard: React.FC<KpiCardProps> = ({
   if (loading) {
     return (
       <div
-        className={`surface-card rounded-xl px-3.5 py-3 min-h-[106px] flex items-center justify-between gap-2.5 animate-pulse ${className}`}
+        className={`surface-card rounded-lg px-3 py-2 min-h-[88px] flex items-center justify-between gap-2 animate-pulse ${className}`}
       >
         <div className="flex-1 space-y-2.5">
           <div className="flex items-center gap-2">
@@ -310,7 +310,7 @@ export const KpiCard: React.FC<KpiCardProps> = ({
           <div className="h-6 w-20 rounded bg-[var(--bg-elevated)]" />
           <div className="h-2.5 w-28 rounded bg-[var(--bg-inset)]" />
         </div>
-        <div className="w-[68px] h-[40px] rounded-lg bg-[var(--bg-inset)] shrink-0" />
+        <div className="w-[56px] h-[32px] rounded-lg bg-[var(--bg-inset)] shrink-0" />
       </div>
     );
   }
@@ -416,8 +416,8 @@ export const KpiCard: React.FC<KpiCardProps> = ({
       <div className="min-w-0 flex-1 flex flex-col justify-between self-stretch gap-1.5">
         <div className="flex items-center justify-between gap-1.5 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
-            <div className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 ${iconStyle.bg} border ${iconStyle.border}`}>
-              <CardIcon className={`w-3 h-3 ${iconStyle.text}`} />
+            <div className={`w-4 h-4 rounded flex items-center justify-center shrink-0 ${iconStyle.bg} border ${iconStyle.border}`}>
+              <CardIcon className={`w-2.5 h-2.5 ${iconStyle.text}`} />
             </div>
             <span className="text-xs font-medium text-[var(--text-muted)] truncate">{title}</span>
           </div>
@@ -434,7 +434,7 @@ export const KpiCard: React.FC<KpiCardProps> = ({
         ) : empty ? (
           <div className="text-xs text-[var(--text-muted)]">{emptyMessage}</div>
         ) : (
-          <div className={`text-xl font-semibold leading-none tracking-tight tabular-nums ${valueColorClass}`}>
+          <div className={`text-lg font-semibold leading-none tracking-tight tabular-nums ${valueColorClass}`}>
             <span>{formattedValue}</span>
             {unit && <span className="text-xs font-normal text-[var(--text-muted)] ml-1">{unit}</span>}
           </div>
@@ -465,7 +465,7 @@ export const KpiCard: React.FC<KpiCardProps> = ({
     </div>
   );
 
-  const baseClass = `surface-card rounded-xl px-3.5 py-3 min-h-[106px] text-left w-full h-full ${className}`;
+  const baseClass = `surface-card rounded-lg px-3 py-2 min-h-[88px] text-left w-full h-full ${className}`;
 
   if (onClick) {
     return (

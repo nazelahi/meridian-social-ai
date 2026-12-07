@@ -1,11 +1,12 @@
 import { Type } from '@google/genai';
 import { getDb } from '../../db/database.ts';
-import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { getAIProvider } from '../geminiClient.ts';
 import { generateId, wrapUntrustedData } from '../../security/crypto.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
 import { searchRelevantPageKnowledge } from '../stage2/knowledgeAndFreshness.ts';
 import { runLeadIntelligenceAgent } from './leadAgent.ts';
+import { recordActivity } from '../../services/activityService.ts';
+import { dispatchMetaCommentReply, sendMessengerReply } from '../../meta/metaClient.ts';
 
 interface CommentAnalysis {
   intent: string;
@@ -187,7 +188,6 @@ Classify this comment and draft a safe reply if appropriate.`,
     comment.id
   );
 
-  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
 
   db.prepare(
     `UPDATE conversations
@@ -205,7 +205,6 @@ Classify this comment and draft a safe reply if appropriate.`,
     conversation.id
   );
 
-  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'conversations', recordId: conversation.id, operation: 'UPDATE' });
 
   // Extract lead if buying intent detected and lead capture enabled
   const controls = db
@@ -229,7 +228,6 @@ Classify this comment and draft a safe reply if appropriate.`,
   // Decide whether to post autonomous reply
   if (mustEscalate) {
     db.prepare("UPDATE comments SET reply_status = 'ESCALATED' WHERE id = ?").run(comment.id);
-    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
     return {
       status: 'ESCALATED',
       escalationCategory: escalationReason,
@@ -240,7 +238,6 @@ Classify this comment and draft a safe reply if appropriate.`,
 
   if (analysis.isSpam || !analysis.needsReply) {
     db.prepare("UPDATE comments SET reply_status = 'IGNORED' WHERE id = ?").run(comment.id);
-    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
     return { status: 'IGNORED', analysis };
   }
 
@@ -253,33 +250,82 @@ Classify this comment and draft a safe reply if appropriate.`,
     .get(params.pageId) as { count: number };
 
   const maxHourly = controls?.max_replies_per_page_per_hour ?? 20;
+
+  // Engagement Autopilot mode: MANUAL queues everything, HYBRID auto-replies only
+  // low-risk interactions, AUTOMATIC follows the global safety gates only.
+  const isDmChannel = String(comment.channel || '') === 'DM';
+  const engagementMode = String(
+    isDmChannel ? page.engagement_messenger_mode : page.engagement_comment_mode
+  ) || 'HYBRID';
+
+  const SENSITIVE_INTENT = /complaint|refund|cancel|angry|legal|payment|fraud|scam|threat|abuse/i;
+  const hybridNeedsApproval =
+    engagementMode === 'HYBRID' &&
+    (analysis.sentiment === 'negative' ||
+      analysis.sentiment === 'urgent' ||
+      SENSITIVE_INTENT.test(String(analysis.intent || '')) ||
+      SENSITIVE_INTENT.test(String(comment.message || '').slice(0, 200)));
+
   const canAutoReply =
-    !controls?.emergency_shutdown &&
-    Boolean(controls?.auto_reply_enabled) &&
-    Boolean(page.auto_reply_enabled) &&
-    !page.emergency_paused &&
-    hourlyCount.count < maxHourly;
+    engagementMode === 'AUTOMATIC' ||
+    (engagementMode === 'HYBRID' && !hybridNeedsApproval)
+      ? !controls?.emergency_shutdown &&
+        Boolean(controls?.auto_reply_enabled) &&
+        Boolean(page.auto_reply_enabled) &&
+        !page.emergency_paused &&
+        hourlyCount.count < maxHourly
+      : false;
 
   if (!canAutoReply) {
     db.prepare("UPDATE comments SET reply_status = 'PENDING' WHERE id = ?").run(comment.id);
-    queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
     return {
       status: 'QUEUED_FOR_MANUAL_REVIEW',
       suggestedReply: analysis.suggestedReply,
-      reason: hourlyCount.count >= maxHourly ? 'Hourly reply rate limit reached' : 'Auto-reply paused',
+      reason:
+        engagementMode === 'MANUAL'
+          ? 'Manual mode — AI reply queued for approval'
+          : hybridNeedsApproval
+            ? 'Hybrid mode — sensitive interaction requires approval'
+            : hourlyCount.count >= maxHourly
+              ? 'Hourly reply rate limit reached'
+              : 'Auto-reply paused',
       analysis,
     };
   }
 
-  // Record autonomous reply (dispatched to Graph API by meta service)
+  // Dispatch the reply through the official Graph API — never mark SENT without a real meta_reply_id
   const replyId = generateId('rep');
   const idempotencyKey = `reply_${comment.id}`;
+  const isDm = String(comment.channel || '') === 'DM';
+  let metaReplyId: string | null = null;
+  let sendError: string | null = null;
+
+  try {
+    if (isDm) {
+      if (!comment.author_meta_id) throw new Error('Missing recipient PSID for Messenger reply');
+      const sent = await sendMessengerReply({
+        pageId: params.pageId,
+        recipientPsid: String(comment.author_meta_id),
+        message: analysis.suggestedReply,
+      });
+      metaReplyId = sent.metaReplyId;
+    } else {
+      const sent = await dispatchMetaCommentReply({
+        pageId: params.pageId,
+        metaCommentId: String(comment.meta_comment_id),
+        message: analysis.suggestedReply,
+      });
+      metaReplyId = sent.metaReplyId;
+    }
+  } catch (err: any) {
+    sendError = err?.message || 'Meta API dispatch failed';
+  }
 
   db.prepare(
     `INSERT INTO ai_replies (
       id, workspace_id, page_id, comment_id, conversation_id, reply_text,
-      reply_mode, meta_reply_id, idempotency_key, status
-    ) VALUES (?, ?, ?, ?, ?, ?, 'AUTONOMOUS', ?, ?, ?)`
+      reply_mode, meta_reply_id, idempotency_key, status, error_message, sent_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'AUTONOMOUS', ?, ?, ?, ?, ?)`
   ).run(
     replyId,
     params.workspaceId,
@@ -287,13 +333,43 @@ Classify this comment and draft a safe reply if appropriate.`,
     comment.id,
     conversation.id,
     analysis.suggestedReply,
-    null,
+    metaReplyId,
     idempotencyKey,
-    'SENT'
+    sendError ? 'FAILED' : 'SENT',
+    sendError,
+    new Date().toISOString()
   );
 
+  if (sendError) {
+    db.prepare("UPDATE comments SET reply_status = 'PENDING' WHERE id = ?").run(comment.id);
+    recordActivity({
+      workspaceId: params.workspaceId,
+      eventType: 'AUTOMATION',
+      source: 'system',
+      pageId: params.pageId,
+      relatedRecordId: replyId,
+      title: `AI reply failed for ${comment.author_name || 'a comment'}`,
+      description: sendError.slice(0, 140),
+      status: 'ERROR',
+      idempotencyKey: `aireply_fail_${replyId}`,
+    });
+    return { status: 'REPLY_FAILED', error: sendError, analysis };
+  }
+
   db.prepare("UPDATE comments SET reply_status = 'REPLIED' WHERE id = ?").run(comment.id);
-  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'comments', recordId: comment.id, operation: 'UPDATE' });
+
+  recordActivity({
+    workspaceId: params.workspaceId,
+    eventType: 'AI_ACTION',
+    source: 'ai',
+    pageId: params.pageId,
+    relatedRecordId: replyId,
+    title: `AI reply sent on ${comment.author_name || 'a comment'}`,
+    description: analysis.suggestedReply.slice(0, 140),
+    actorName: 'AI Community Agent',
+    status: 'SUCCESS',
+    idempotencyKey: `aireply_${replyId}`,
+  });
 
   return {
     status: 'REPLIED',

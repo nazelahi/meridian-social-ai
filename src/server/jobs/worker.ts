@@ -1,9 +1,15 @@
 import crypto from 'node:crypto';
 import { getDb } from '../db/database.ts';
 import { aiOrchestrator } from '../ai/orchestrator.ts';
-import { checkConnectionsExpiry, publishPostToMeta } from '../meta/metaClient.ts';
-import { runCloudSyncTick, stopCloudSync, queueLocalChange } from '../db/supabaseSync.ts';
+import { checkConnectionsExpiry, publishPostToMeta, syncPageMessengerFallback } from '../meta/metaClient.ts';
 import { claimNextJob, completeJob, enqueueJob, failJob } from './jobQueue.ts';
+import { checkDuplicateContent } from '../services/duplicateDetection.ts';
+import { generateWeeklyCalendar, buildAudienceSnapshot } from '../ai/calendarAndAudience.ts';
+import { maybeAutoBackup } from '../services/backupService.ts';
+import { generateCompetitorIntelligenceReport } from '../ai/stage2/campaignsCompetitorsExperiments.ts';
+import { generateDailyBriefing } from '../ai/dailyBriefing.ts';
+import { runSocialListeningScan } from '../ai/socialListening.ts';
+import { analyzeBrandProfile } from '../ai/brandBrain.ts';
 import { generateId } from '../security/crypto.ts';
 import { parseJsonSafe } from '../middleware/security.ts';
 import { scanProactiveAlerts } from '../ai/stage2/proactiveAndOpportunities.ts';
@@ -12,8 +18,8 @@ import { runAutomationWorkflow } from './workflowEngine.ts';
 const WORKER_ID = `wrk_${crypto.randomBytes(4).toString('hex')}`;
 let pollTimer: NodeJS.Timeout | null = null;
 let scheduleTimer: NodeJS.Timeout | null = null;
-let cloudSyncTimer: NodeJS.Timeout | null = null;
 let isShuttingDown = false;
+let lastRetentionAt = 0;
 
 export async function processSingleJob(job: Record<string, any>): Promise<unknown> {
   const payload = parseJsonSafe<Record<string, any>>(job.payload_json, {});
@@ -39,7 +45,18 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
       return { skipped: true, reason: 'Page paused' };
     }
     if (pageRow && pageRow.autopilot_enabled === 0 && job.job_type !== 'TOKEN_EXPIRY_CHECK') {
-      return { skipped: true, reason: 'Autopilot disabled for page' };
+      // PUBLISHING_SCHEDULER also handles user-scheduled posts — those are not
+      // autonomous, so only block autopilot-generated AUTO_APPROVED content.
+      let bypassAutopilotGate = false;
+      if (job.job_type === 'PUBLISHING_SCHEDULER' && payload.contentId) {
+        const lc = db
+          .prepare('SELECT lifecycle_status FROM generated_content WHERE id = ?')
+          .get(String(payload.contentId)) as { lifecycle_status?: string } | undefined;
+        bypassAutopilotGate = lc?.lifecycle_status !== 'AUTO_APPROVED';
+      }
+      if (!bypassAutopilotGate) {
+        return { skipped: true, reason: 'Autopilot disabled for page' };
+      }
     }
     const caps = parseJsonSafe<Record<string, boolean>>(pageRow?.autopilot_capabilities_json ?? '{}', {});
     const capabilityMap: Record<string, string> = {
@@ -49,6 +66,7 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
       THUMBNAIL_GENERATION: 'imageGeneration',
       PUBLISHING_SCHEDULER: 'publishing',
       COMMENT_PROCESSING: 'commentManagement',
+      MESSENGER_SYNC: 'commentManagement',
       LEAD_EXTRACTION: 'leadDetection',
       ANALYTICS_SYNC: 'performanceAnalysis',
       WEEKLY_STRATEGY_REPORT: 'performanceAnalysis',
@@ -118,8 +136,66 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
 
       const parsed = parseJsonSafe<{ entry?: Array<Record<string, any>> }>(event.payload_json, {});
       let commentsQueued = 0;
+      let messagesQueued = 0;
 
       for (const entry of parsed.entry ?? []) {
+        // Messenger Platform events (entry.messaging) — DM text messages
+        for (const msg of entry.messaging ?? []) {
+          if (msg?.message?.is_echo || !msg?.message?.text || !msg?.sender?.id) continue;
+          const page = db
+            .prepare('SELECT id, workspace_id, meta_page_id FROM facebook_pages WHERE meta_page_id = ? LIMIT 1')
+            .get(entry.id) as { id: string; workspace_id: string; meta_page_id: string } | undefined;
+          if (!page) continue;
+
+          const threadKey = `dm_${msg.recipient?.id ?? page.meta_page_id}_${msg.sender.id}`;
+          const convId = generateId('cnv');
+          db.prepare(
+            `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id, last_message_at)
+             VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+             ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET last_message_at = datetime('now')`
+          ).run(convId, page.workspace_id, page.id, threadKey, 'Messenger User', msg.sender.id);
+
+          const convRow = db
+            .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
+            .get(page.id, threadKey) as { id: string };
+
+          const commentId = generateId('cmt');
+          const ins = db
+            .prepare(
+              `INSERT OR IGNORE INTO comments (
+                id, workspace_id, page_id, conversation_id, meta_comment_id,
+                author_name, author_meta_id, message, channel, needs_reply, received_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DM', 1, ?)`
+            )
+            .run(
+              commentId,
+              page.workspace_id,
+              page.id,
+              convRow.id,
+              `dm_${msg.message.mid}`,
+              'Messenger User',
+              msg.sender.id,
+              String(msg.message.text),
+              new Date(msg.timestamp || Date.now()).toISOString()
+            );
+
+          if (ins.changes > 0) {
+            const row = db
+              .prepare('SELECT id FROM comments WHERE page_id = ? AND meta_comment_id = ?')
+              .get(page.id, `dm_${msg.message.mid}`) as { id: string } | undefined;
+            if (row) {
+              enqueueJob({
+                workspaceId: page.workspace_id,
+                pageId: page.id,
+                jobType: 'COMMENT_PROCESSING',
+                payload: { commentId: row.id },
+                idempotencyKey: `cmt_proc_${row.id}`,
+              });
+              messagesQueued += 1;
+            }
+          }
+        }
+
         for (const change of entry.changes ?? []) {
           if (change.field === 'feed' && change.value?.item === 'comment' && change.value?.comment_id) {
             const page = db
@@ -139,7 +215,6 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
               .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
               .get(page.id, threadId) as { id: string };
 
-            queueLocalChange({ workspaceId: page.workspace_id, tableName: 'conversations', recordId: convRow.id, operation: 'INSERT' });
 
             const commentId = generateId('cmt');
             db.prepare(
@@ -163,7 +238,6 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
               .get(page.id, String(change.value.comment_id)) as { id: string } | undefined;
 
             if (inserted) {
-              queueLocalChange({ workspaceId: page.workspace_id, tableName: 'comments', recordId: inserted.id, operation: 'INSERT' });
               enqueueJob({
                 workspaceId: page.workspace_id,
                 pageId: page.id,
@@ -180,7 +254,12 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
       db.prepare("UPDATE webhook_events SET status = 'PROCESSED', processed_at = datetime('now') WHERE id = ?").run(
         event.id
       );
-      return { commentsQueued };
+      return { commentsQueued, messagesQueued };
+    }
+
+    case 'MESSENGER_SYNC': {
+      if (!job.page_id) throw new Error('page_id required');
+      return syncPageMessengerFallback(job.workspace_id, job.page_id);
     }
 
     case 'LEAD_EXTRACTION': {
@@ -211,6 +290,51 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
 
     case 'PROACTIVE_SCAN': {
       return scanProactiveAlerts(job.workspace_id);
+    }
+
+    case 'WEEKLY_CALENDAR_GENERATION': {
+      if (!job.page_id) throw new Error('page_id required');
+      const weekStart = String(payload.weekStart || new Date().toISOString().slice(0, 10));
+      const count = await generateWeeklyCalendar(job.workspace_id, job.page_id, weekStart);
+      return { entries: count };
+    }
+
+    case 'AUDIENCE_ANALYSIS': {
+      if (!job.page_id) throw new Error('page_id required');
+      return { snapshotId: buildAudienceSnapshot(job.workspace_id, job.page_id) };
+    }
+
+    case 'COMPETITOR_ANALYSIS': {
+      if (!job.page_id) throw new Error('page_id required');
+      // Skip silently when the page has no registered competitors — avoids
+      // failed-job noise for pages that don't use the feature.
+      const count = getDb()
+        .prepare('SELECT COUNT(*) AS n FROM competitors WHERE workspace_id = ? AND page_id = ?')
+        .get(job.workspace_id, job.page_id) as { n: number };
+      if (!count.n) return { skipped: true, reason: 'no competitors registered' };
+      await generateCompetitorIntelligenceReport(job.workspace_id, job.page_id, triggeredByUserId);
+      return { analyzed: count.n };
+    }
+
+    case 'DAILY_BRIEFING': {
+      const result = await generateDailyBriefing(job.workspace_id, job.page_id || null);
+      return result;
+    }
+
+    case 'SOCIAL_LISTENING_SCAN': {
+      if (!job.page_id) throw new Error('page_id required');
+      return runSocialListeningScan(job.workspace_id, job.page_id);
+    }
+
+    case 'BRAND_PROFILE_ANALYSIS': {
+      if (!job.page_id) throw new Error('page_id required');
+      try {
+        const proposal = await analyzeBrandProfile(job.workspace_id, job.page_id);
+        return { confidence: proposal.confidence, sampleSize: proposal.sampleSize };
+      } catch (err) {
+        // Not enough published posts yet — not a failure worth retrying weekly
+        return { skipped: true, reason: err instanceof Error ? err.message : 'analysis unavailable' };
+      }
     }
 
     case 'WORKFLOW_EXECUTION': {
@@ -250,18 +374,42 @@ export function runSchedulerTick(): void {
   if (isShuttingDown) return;
   const db = getDb();
   const nowIso = new Date().toISOString();
+  const today = nowIso.slice(0, 10);
 
-  // 1. Enqueue due scheduled posts safely with idempotency keys
+  // 1. Enqueue due scheduled posts safely with idempotency keys.
+  //    AUTO_APPROVED posts with no schedule publish ASAP; SCHEDULED posts
+  //    wait for their scheduled_for time.
   const duePosts = db
     .prepare(
-      `SELECT id, workspace_id, page_id FROM generated_content
-       WHERE lifecycle_status IN ('SCHEDULED', 'AUTO_APPROVED')
-         AND scheduled_for IS NOT NULL
-         AND scheduled_for <= ?`
+      `SELECT id, workspace_id, page_id, headline, body_text, hashtags_json, scheduled_for FROM generated_content
+       WHERE (lifecycle_status = 'AUTO_APPROVED')
+          OR (lifecycle_status = 'SCHEDULED' AND scheduled_for IS NOT NULL AND scheduled_for <= ?)`
     )
-    .all(nowIso) as Array<{ id: string; workspace_id: string; page_id: string }>;
+    .all(nowIso) as Array<{ id: string; workspace_id: string; page_id: string; headline: string; body_text: string; hashtags_json: string; scheduled_for: string | null }>;
 
   for (const post of duePosts) {
+    // Duplicate guard at queue-add time: skip enqueueing duplicate/scheduled-duplicate posts
+    try {
+      const dup = checkDuplicateContent({
+        workspaceId: post.workspace_id,
+        pageId: post.page_id,
+        contentId: post.id,
+        text: `${post.headline || ''} ${post.body_text || ''} ${parseJsonSafe<string[]>(post.hashtags_json, []).join(' ')}`,
+        scheduledFor: post.scheduled_for ?? null,
+        contentType: 'post',
+      });
+      if (dup.status === 'EXACT_DUPLICATE' || dup.status === 'SCHEDULED_DUPLICATE') {
+        console.warn(`[Scheduler] Skipping duplicate post ${post.id}: ${dup.reason}`);
+        continue;
+      }
+      if (dup.status === 'HIGHLY_SIMILAR') {
+        // highly similar same-page posts require review; do not auto-queue
+        console.warn(`[Scheduler] Skipping highly-similar post ${post.id}: ${dup.reason}`);
+        continue;
+      }
+    } catch {
+      // ignore guard errors; proceed to enqueue
+    }
     enqueueJob({
       workspaceId: post.workspace_id,
       pageId: post.page_id,
@@ -271,9 +419,91 @@ export function runSchedulerTick(): void {
     });
   }
 
-  // 2. Daily token expiry check & hourly proactive alert scan per workspace
-  const today = nowIso.slice(0, 10);
+  // 2. Daily autopilot loop — once per day per autopilot-enabled page:
+  //    refresh research topics, then generate the next content package.
+  //    Idempotency keys make each enqueue fire exactly once per day.
+  const autopilotPages = db
+    .prepare(
+      `SELECT id, workspace_id FROM facebook_pages
+       WHERE autopilot_enabled = 1 AND is_enabled = 1 AND emergency_paused = 0`
+    )
+    .all() as Array<{ id: string; workspace_id: string }>;
+  for (const page of autopilotPages) {
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'PAGE_RESEARCH_UPDATE',
+      payload: {},
+      idempotencyKey: `daily_research_${page.id}_${today}`,
+    });
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'DAILY_CONTENT_GENERATION',
+      payload: {},
+      idempotencyKey: `daily_content_${page.id}_${today}`,
+    });
+    // Hourly Messenger DM sync so the unified inbox stays fresh
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'MESSENGER_SYNC',
+      payload: {},
+      idempotencyKey: `msg_sync_${page.id}_${nowIso.slice(0, 13)}`,
+    });
+    // Weekly content calendar + audience snapshot (Monday-anchored week key)
+    const weekStart = new Date(Date.now() - ((new Date().getDay() + 6) % 7) * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'WEEKLY_CALENDAR_GENERATION',
+      payload: { weekStart },
+      idempotencyKey: `cal_week_${page.id}_${weekStart}`,
+    });
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'AUDIENCE_ANALYSIS',
+      payload: {},
+      idempotencyKey: `aud_week_${page.id}_${weekStart}`,
+    });
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'COMPETITOR_ANALYSIS',
+      payload: {},
+      idempotencyKey: `comp_week_${page.id}_${weekStart}`,
+    });
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'SOCIAL_LISTENING_SCAN',
+      payload: {},
+      idempotencyKey: `listen_week_${page.id}_${weekStart}`,
+    });
+    enqueueJob({
+      workspaceId: page.workspace_id,
+      pageId: page.id,
+      jobType: 'BRAND_PROFILE_ANALYSIS',
+      payload: {},
+      idempotencyKey: `brand_week_${page.id}_${weekStart}`,
+    });
+  }
+
+  // 3. Daily token expiry check & hourly proactive alert scan per workspace
   const hourBucket = nowIso.slice(0, 13);
+
+  // 4. Daily retention sweep — keep ai_usage_records bounded (90 days)
+  if (Date.now() - lastRetentionAt > 24 * 60 * 60 * 1000) {
+    lastRetentionAt = Date.now();
+    try {
+      db.prepare("DELETE FROM ai_usage_records WHERE created_at < datetime('now', '-90 days')").run();
+    } catch {
+      // retention is best-effort
+    }
+  }
   const workspaces = db.prepare('SELECT id FROM workspaces').all() as Array<{ id: string }>;
   for (const ws of workspaces) {
     enqueueJob({
@@ -283,9 +513,20 @@ export function runSchedulerTick(): void {
     });
     enqueueJob({
       workspaceId: ws.id,
+      jobType: 'DAILY_BRIEFING',
+      payload: {},
+      idempotencyKey: `briefing_${ws.id}_${today}`,
+    });
+    enqueueJob({
+      workspaceId: ws.id,
       jobType: 'PROACTIVE_SCAN',
       idempotencyKey: `pro_scan_${ws.id}_${hourBucket}`,
     });
+    try {
+      maybeAutoBackup(ws.id);
+    } catch {
+      // backup is best-effort; never block the scheduler
+    }
   }
 }
 
@@ -301,18 +542,10 @@ export function startBackgroundWorker(): void {
     runSchedulerTick();
   }, 30_000);
 
-  // Cloud sync: push queued rows to Supabase periodically (also triggered per-mutation).
-  cloudSyncTimer = setInterval(() => {
-    void runCloudSyncTick();
-  }, 15_000);
-
   // Run initial scheduler sweep after boot
   setTimeout(() => {
     if (!isShuttingDown) runSchedulerTick();
   }, 2000);
-  setTimeout(() => {
-    if (!isShuttingDown) void runCloudSyncTick();
-  }, 5000);
 }
 
 export function stopBackgroundWorker(): void {
@@ -325,11 +558,6 @@ export function stopBackgroundWorker(): void {
     clearInterval(scheduleTimer);
     scheduleTimer = null;
   }
-  if (cloudSyncTimer) {
-    clearInterval(cloudSyncTimer);
-    cloudSyncTimer = null;
-  }
-  stopCloudSync();
   // Release any active locks held by this worker instance
   try {
     const db = getDb();

@@ -14,6 +14,7 @@ import {
   Languages,
 } from 'lucide-react';
 import { ApiClient } from '../api.ts';
+import { resolveMediaUrl } from '../apiBase.ts';
 import { PageSummary } from './DashboardAndPages.tsx';
 import { NavSection, RepurposeFormat } from '../../shared/types.ts';
 
@@ -30,6 +31,10 @@ export const ResearchView: React.FC<{
   const [newSource, setNewSource] = useState({ name: '', sourceType: 'RSS', url: '', credibilityTier: 'HIGH' });
   const [running, setRunning] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [topics, setTopics] = useState<Array<Record<string, any>>>([]);
+  const [showTopics, setShowTopics] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; status?: number; error?: string }>>({});
 
   useEffect(() => {
     if (selectedPageId !== 'all') setTargetPageId(selectedPageId);
@@ -67,11 +72,15 @@ export const ResearchView: React.FC<{
     setMsg(null);
     try {
       const res = await api.post<any>('/api/research/run', { pageId: targetPageId, background });
+      await loadSources();
       if (background) {
         setMsg('Background research job enqueued. Monitor progress in Automation Center.');
       } else {
         setMsg(`Research completed: ${res.topicsCreated} new scored topic opportunities stored.`);
         onTopicsUpdated();
+        const t = await api.get<{ topics: Array<Record<string, any>> }>(`/api/research/topics?pageId=${targetPageId}`);
+        setTopics((t.topics || []).slice(0, 8));
+        setShowTopics(true);
       }
     } catch (err: any) {
       setMsg(err.message);
@@ -153,6 +162,18 @@ export const ResearchView: React.FC<{
             <option value="NEWS_API">News Provider</option>
           </select>
         </div>
+        <div>
+          <label className="block text-xs text-[var(--text-secondary)] mb-1">Credibility</label>
+          <select
+            value={newSource.credibilityTier}
+            onChange={(e) => setNewSource({ ...newSource, credibilityTier: e.target.value })}
+            className="app-input w-full px-3 py-2 rounded-lg text-sm"
+          >
+            <option value="HIGH">High — verified publications</option>
+            <option value="MEDIUM">Medium — industry blogs</option>
+            <option value="LOW">Low — aggregators / unverified</option>
+          </select>
+        </div>
         <div className="md:col-span-2">
           <label className="block text-xs text-[var(--text-secondary)] mb-1">Feed or Endpoint URL (HTTPS)</label>
           <input
@@ -199,12 +220,39 @@ export const ResearchView: React.FC<{
                   <td className="py-3 px-4 text-[var(--text-secondary)]">{src.credibility_tier}</td>
                   <td className="py-3 px-4 font-mono text-[var(--text-muted)] tabular-nums">
                     {src.last_polled_at || 'Pending'}
+                    {testResults[src.id] && (
+                      <div className={`text-[10px] ${testResults[src.id].ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {testResults[src.id].ok
+                          ? `OK · HTTP ${testResults[src.id].status}`
+                          : `Fail · ${testResults[src.id].error || `HTTP ${testResults[src.id].status}`}`}
+                      </div>
+                    )}
                   </td>
-                  <td className="py-3 px-6 text-right">
+                  <td className="py-3 px-6 text-right space-x-2">
+                    <button
+                      type="button"
+                      disabled={testingId === src.id}
+                      onClick={async () => {
+                        setTestingId(src.id);
+                        try {
+                          const r = await api.post<any>(`/api/research/sources/${src.id}/test`, {});
+                          setTestResults((t) => ({ ...t, [src.id]: r }));
+                        } catch (err: any) {
+                          setTestResults((t) => ({ ...t, [src.id]: { ok: false, error: err.message } }));
+                        } finally {
+                          setTestingId(null);
+                        }
+                      }}
+                      className="text-[var(--text-muted)] hover:text-[var(--accent-cyan)] cursor-pointer disabled:opacity-50"
+                      title="Test feed"
+                    >
+                      {testingId === src.id ? '…' : 'Test'}
+                    </button>
                     <button
                       type="button"
                       aria-label={`Delete ${src.name}`}
                       onClick={async () => {
+                        if (!window.confirm(`Delete research source "${src.name}"?`)) return;
                         await api.del(`/api/research/sources/${src.id}`);
                         await loadSources();
                       }}
@@ -226,6 +274,39 @@ export const ResearchView: React.FC<{
           </table>
         </div>
       </div>
+
+      {showTopics && topics.length > 0 && (
+        <div className="surface-card rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowTopics((v) => !v)}
+            className="w-full px-6 py-4 border-b border-[var(--border-default)] text-sm font-semibold text-[var(--text-primary)] text-left flex items-center justify-between"
+          >
+            <span>Latest Topic Opportunities ({topics.length} shown)</span>
+            <span className="text-[var(--text-muted)]">{showTopics ? '▲' : '▼'}</span>
+          </button>
+          {showTopics && (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {topics.map((t) => (
+                <div key={t.id} className="px-6 py-3 flex items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-[var(--text-primary)] truncate">{t.title}</div>
+                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                      {t.category} · {t.credibility_status}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-sm font-mono font-semibold text-[var(--accent-cyan)] tabular-nums">
+                      {Math.round(Number(t.composite_trend_score ?? t.composite_relevance_score ?? 0))}
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)]">trend score</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };
@@ -922,7 +1003,7 @@ export const ContentStudioView: React.FC<{
             <div className="surface-inset rounded-xl overflow-hidden flex items-center justify-center min-h-[220px]">
               {mediaUrl ? (
                 <img
-                  src={mediaUrl}
+                  src={resolveMediaUrl(mediaUrl)}
                   alt={draft.headline}
                   referrerPolicy="no-referrer"
                   className="w-full h-auto object-cover"

@@ -21,12 +21,7 @@
         "minHeight": 720,
         "resizable": true,
         "fullscreen": false,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true,
-        "trafficLightPosition": {
-          "x": 16,
-          "y": 18
-        }
+        "titleBarStyle": "Visible"
       }
     ],
     "security": {

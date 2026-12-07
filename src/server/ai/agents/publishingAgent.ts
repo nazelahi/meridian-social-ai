@@ -1,7 +1,7 @@
 import { getDb } from '../../db/database.ts';
-import { queueLocalChange } from '../../db/supabaseSync.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
 import { PostLifecycleStatus } from '../../../shared/types.ts';
+import { findSimilarPosts } from '../contentSimilarity.ts';
 
 const SENSITIVE_KEYWORDS = [
   'medical',
@@ -105,6 +105,25 @@ export function evaluatePublishingPolicy(params: {
     }
   }
 
+  const forbiddenPhrases = parseJsonSafe<string[]>(profile?.forbidden_phrases_json, []);
+  for (const phrase of forbiddenPhrases) {
+    if (phrase && lowerBody.includes(String(phrase).toLowerCase())) {
+      reasons.push(`Contains forbidden brand phrase ("${phrase}").`);
+    }
+  }
+
+  const similar = findSimilarPosts(
+    params.workspaceId,
+    params.pageId,
+    `${content.headline || ''} ${content.body_text || ''}`
+  );
+  const closest = similar[0];
+  if (closest && closest.similarity >= 0.8) {
+    reasons.push(`Near-duplicate of recent post "${closest.headline.slice(0, 60)}" (${Math.round(closest.similarity * 100)}% similar).`);
+  } else if (closest && closest.similarity >= 0.6) {
+    reasons.push(`High topical overlap with recent post "${closest.headline.slice(0, 60)}" (${Math.round(closest.similarity * 100)}% similar) — review for repetition.`);
+  }
+
   if (topic?.credibility_status === 'UNVERIFIED_CLAIM') {
     reasons.push('Topic credibility is marked UNVERIFIED_CLAIM.');
   } else if (
@@ -127,9 +146,9 @@ export function evaluatePublishingPolicy(params: {
     reasons.push(`AI confidence score (${content.confidence_score}%) is below 75%.`);
   }
 
-  const minW = profile?.target_word_count_min ?? 300;
-  const maxW = profile?.target_word_count_max ?? 400;
-  if (content.word_count < Math.max(150, minW - 40) || content.word_count > maxW + 60) {
+  const minW = profile?.target_word_count_min ?? 60;
+  const maxW = profile?.target_word_count_max ?? 140;
+  if (content.word_count < Math.max(30, minW - 40) || content.word_count > maxW + 80) {
     reasons.push(`Word count (${content.word_count}) deviates from target range (${minW}-${maxW}).`);
   }
 
@@ -161,7 +180,6 @@ export function evaluatePublishingPolicy(params: {
     params.workspaceId
   );
 
-  queueLocalChange({ workspaceId: params.workspaceId, tableName: 'generated_content', recordId: params.contentId, operation: 'UPDATE' });
 
   return {
     requiresApproval,

@@ -19,6 +19,7 @@ interface AISettingsOverviewResponse {
   effectiveModel: string;
   effectiveStatus: AIConnectionStatus;
   requireWorkspaceKey: boolean;
+  memberCount?: number;
   canManageWorkspaceKey: boolean;
   personalConfig: AIProviderConfigDTO;
   workspaceConfig: AIProviderConfigDTO;
@@ -223,6 +224,9 @@ export const GeminiProviderSettingsCard: React.FC<{
     : data?.workspaceConfig.connectionStatus ?? 'NOT_CONFIGURED';
 
   const models = data?.models ?? [];
+  // Single-member workspaces don't need the personal/workspace split — one
+  // workspace-scoped key covers interactive and scheduled AI jobs.
+  const isSingleMember = (data?.memberCount ?? 0) > 0 && (data?.memberCount ?? 0) <= 1;
 
   return (
     <div className="space-y-6">
@@ -304,8 +308,25 @@ export const GeminiProviderSettingsCard: React.FC<{
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {isSingleMember && data?.personalConfig.configured && (
+          <div className="px-4 py-3 rounded-xl banner-warning text-xs flex flex-wrap items-center justify-between gap-3">
+            <span>
+              A personal API key is still saved and takes precedence over the workspace key.
+              Remove it so the key below is used for everything.
+            </span>
+            <button
+              type="button"
+              onClick={handleRemovePersonal}
+              className="btn-accent-subtle px-3 py-1 rounded-lg font-medium cursor-pointer shrink-0"
+            >
+              Remove Personal Key
+            </button>
+          </div>
+        )}
+
+        <div className={`grid grid-cols-1 ${isSingleMember ? '' : 'lg:grid-cols-2'} gap-6`}>
           {/* Personal API Key Panel */}
+          {!isSingleMember && (
           <form onSubmit={handleSavePersonal} className="surface-inset p-5 rounded-xl space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -411,14 +432,19 @@ export const GeminiProviderSettingsCard: React.FC<{
               )}
             </div>
           </form>
+          )}
 
           {/* Workspace-Managed API Key Panel */}
           <form onSubmit={handleSaveWorkspace} className="surface-inset p-5 rounded-xl space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">Workspace-Managed Gemini API Key</h3>
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  {isSingleMember ? 'Gemini API Key' : 'Workspace-Managed Gemini API Key'}
+                </h3>
                 <p className="text-[11px] text-[var(--text-muted)]">
-                  Shared team key managed by workspace owners &amp; admins; also used for scheduled autonomous jobs.
+                  {isSingleMember
+                    ? 'Your Gemini key — encrypted at rest and used for all AI features, including scheduled autonomous jobs.'
+                    : 'Shared team key managed by workspace owners & admins; also used for scheduled autonomous jobs.'}
                 </p>
               </div>
               <span className={`text-xs font-medium ${statusColorClass(workspaceStatus)}`}>
@@ -471,7 +497,9 @@ export const GeminiProviderSettingsCard: React.FC<{
                   </div>
 
                   <div>
-                    <label className="block text-[var(--text-secondary)] mb-1">Workspace Default Model</label>
+                    <label className="block text-[var(--text-secondary)] mb-1">
+                      {isSingleMember ? 'Default Model' : 'Workspace Default Model'}
+                    </label>
                     <select
                       value={workspaceModel}
                       onChange={(e) => setWorkspaceModel(e.target.value)}
@@ -485,15 +513,17 @@ export const GeminiProviderSettingsCard: React.FC<{
                     </select>
                   </div>
 
-                  <label className="inline-flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={requireWorkspaceKey}
-                      onChange={(e) => setRequireWorkspaceKey(e.target.checked)}
-                      className="accent-[#45D9E0]"
-                    />
-                    <span>Require workspace-managed key (ignore member personal keys)</span>
-                  </label>
+                  {!isSingleMember && (
+                    <label className="inline-flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={requireWorkspaceKey}
+                        onChange={(e) => setRequireWorkspaceKey(e.target.checked)}
+                        className="accent-[#45D9E0]"
+                      />
+                      <span>Require workspace-managed key (ignore member personal keys)</span>
+                    </label>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -502,7 +532,7 @@ export const GeminiProviderSettingsCard: React.FC<{
                     disabled={savingWorkspace}
                     className="btn-primary px-3.5 py-2 rounded-lg text-xs cursor-pointer"
                   >
-                    {savingWorkspace ? 'Saving...' : 'Save Workspace Settings'}
+                    {savingWorkspace ? 'Saving...' : isSingleMember ? 'Save Settings' : 'Save Workspace Settings'}
                   </button>
                   <button
                     type="button"

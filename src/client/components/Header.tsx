@@ -11,6 +11,8 @@ import {
   WifiOff,
   Check,
   Search,
+  Cpu,
+  Settings,
 } from 'lucide-react';
 import { PageSummary } from '../views/DashboardAndPages.tsx';
 import { ThemeSwitcher } from './ThemeSwitcher.tsx';
@@ -23,11 +25,14 @@ interface HeaderProps {
   selectedPageId: string;
   onSelectPageId: (id: string) => void;
   openAlertCount: number;
+  criticalAlertCount?: number;
   onOpenAlerts: () => void;
   onNewPost: () => void;
   onOpenMobileMenu: () => void;
+  onOpenSettings: () => void;
   platformInfo: PlatformInfo;
   isOnline: boolean;
+  localAi?: { enabled: boolean; mode: 'selected' | 'primary'; available: boolean } | null;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -37,11 +42,14 @@ export const Header: React.FC<HeaderProps> = ({
   selectedPageId,
   onSelectPageId,
   openAlertCount,
+  criticalAlertCount = 0,
   onOpenAlerts,
   onNewPost,
   onOpenMobileMenu,
+  onOpenSettings,
   platformInfo,
   isOnline,
+  localAi,
 }) => {
   const [pageDropdownOpen, setPageDropdownOpen] = useState(false);
   const [pageSearch, setPageSearch] = useState('');
@@ -69,13 +77,7 @@ export const Header: React.FC<HeaderProps> = ({
   }, [pageDropdownOpen]);
 
   const selectedPage = pages.find((p) => p.id === selectedPageId);
-  // Only macOS uses an overlay title bar, so only it needs traffic-light
-  // clearance on the left. Windows uses the native title bar (no overlay),
-  // so it falls through to the base padding.
-  const padClass =
-    platformInfo.isTauri && platformInfo.isMac
-      ? 'pl-[78px] pr-3.5 sm:pr-6'
-      : 'px-3.5 sm:px-6';
+  const padClass = 'px-3.5 sm:px-6';
 
   const filteredPages = pages.filter((p) =>
     p.page_name.toLowerCase().includes(pageSearch.toLowerCase()) ||
@@ -84,7 +86,6 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header
-      data-tauri-drag-region={platformInfo.isTauri ? 'true' : undefined}
       className={`h-16 ${padClass} glass-header sticky top-0 z-20 flex items-center justify-between gap-3 sm:gap-4 shrink-0 select-none border-b border-[var(--border-default)] shadow-[0_2px_8px_rgba(0,0,0,0.06)]`}
     >
       {/* Left: Breadcrumbs & System Status */}
@@ -122,6 +123,24 @@ export const Header: React.FC<HeaderProps> = ({
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0 animate-pulse">
             <WifiOff className="w-3 h-3" />
             <span className="hidden sm:inline">Offline Mode</span>
+          </span>
+        )}
+
+        {localAi?.enabled && (
+          <span
+            title={
+              localAi.available
+                ? `Apple Intelligence on-device AI active (${localAi.mode === 'primary' ? 'primary provider' : 'selected agents'})`
+                : 'Apple Intelligence enabled but unavailable — falling back to Gemini'
+            }
+            className={`hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-medium border shrink-0 ${
+              localAi.available
+                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+            }`}
+          >
+            <Cpu className="w-3 h-3" />
+            <span>{localAi.available ? 'On-device AI' : 'On-device unavailable'}</span>
           </span>
         )}
       </div>
@@ -242,6 +261,17 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
+        {/* Settings */}
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          aria-label="Settings"
+          title="Settings"
+          className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] hover:border-[var(--border-selected)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all cursor-pointer shadow-xs"
+        >
+          <Settings className="w-3.5 h-3.5" />
+        </button>
+
         {/* Single-Click Theme Switcher */}
         <ThemeSwitcher />
 
@@ -255,13 +285,16 @@ export const Header: React.FC<HeaderProps> = ({
         >
           <Bell className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
           {openAlertCount > 0 ? (
-            <span className="inline-flex items-center justify-center px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-[var(--accent-cyan)] text-[var(--text-on-accent)]">
+            <span
+              className={`inline-flex items-center justify-center px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                criticalAlertCount > 0
+                  ? 'bg-[#E11D48] text-white'
+                  : 'bg-[var(--accent-cyan)] text-[var(--text-on-accent)]'
+              }`}
+            >
               {openAlertCount}
             </span>
-          ) : (
-            <span className="text-[var(--text-muted)] hidden sm:inline">0</span>
-          )}
-          <span className="hidden md:inline text-[var(--text-secondary)]">Alerts</span>
+          ) : null}
         </button>
 
         {/* High-Impact New Post CTA */}

@@ -11,12 +11,14 @@ import {
   Shield,
   ArrowUpRight,
   BookOpen,
+  Search,
   Sparkles,
 } from 'lucide-react';
 import { ApiClient } from '../api.ts';
 import { EngagementChart } from '../components/EngagementChart.tsx';
 import { KpiCard } from '../components/KpiCard.tsx';
 import { computeSeriesChangePct, KpiSeriesPoint } from '../utils/kpiMetrics.ts';
+import { useAutoRefresh } from '../useAutoRefresh.ts';
 import { KnowledgeCategory, NavSection } from '../../shared/types.ts';
 
 export interface PageSummary {
@@ -34,6 +36,8 @@ export interface PageSummary {
   auto_reply_enabled: number;
   autopilot_enabled?: number;
   autopilot_capabilities_json?: string;
+  engagement_comment_mode?: string;
+  engagement_messenger_mode?: string;
   research_enabled: number;
   lead_capture_enabled: number;
   emergency_paused: number;
@@ -42,6 +46,16 @@ export interface PageSummary {
   brand_voice?: string;
   posting_frequency_per_day?: number;
 }
+
+const sparklinePoints = (series: KpiSeriesPoint[], w = 56, h = 20): string => {
+  const values = series.map((p) => Number(p.value) || 0);
+  const max = Math.max(...values, 1);
+  const min = Math.min(...values, 0);
+  const range = Math.max(max - min, 1);
+  return values
+    .map((v, i) => `${((i / Math.max(values.length - 1, 1)) * w).toFixed(1)},${(h - 2 - ((v - min) / range) * (h - 4)).toFixed(1)}`)
+    .join(' ');
+};
 
 export const DashboardView: React.FC<{
   api: ApiClient;
@@ -58,9 +72,14 @@ export const DashboardView: React.FC<{
       aiRepliesDaily?: KpiSeriesPoint[];
       leadsDaily?: KpiSeriesPoint[];
     };
-    engagementSeries: Array<{ date: string; reach: number; engagement: number; linkClicks: number }>;
+    engagementSeries: Array<{ date: string; reach: number; impressions?: number; engagement: number; linkClicks: number }>;
     recentApprovals: Array<Record<string, any>>;
     escalatedConversations: Array<Record<string, any>>;
+    topPosts?: Array<Record<string, any>>;
+    upcomingSchedule?: Array<Record<string, any>>;
+    actionItems?: { pendingComments: number; newLeads: number; failedJobsToday: number; expiringTokens: number };
+    insights?: Array<{ type: string; text: string; severity: 'info' | 'warning' | 'critical' }>;
+    generatedAt?: string;
   } | null>(null);
   const [portfolio, setPortfolio] = useState<Array<Record<string, any>>>([]);
   const [loading, setLoading] = useState(true);
@@ -87,6 +106,8 @@ export const DashboardView: React.FC<{
   useEffect(() => {
     void load();
   }, []);
+
+  useAutoRefresh(load, 60_000);
 
   if (loading) {
     return (
@@ -119,110 +140,15 @@ export const DashboardView: React.FC<{
   const hasLeadsHistory = (trends.leadsDaily?.length ?? 0) >= 2;
   const hasPublishedHistory = (trends.publishedDaily?.length ?? 0) >= 2;
 
-  const metricCards: Array<React.ComponentProps<typeof KpiCard> & { target: NavSection }> = [
-    {
-      title: 'Connected Pages',
-      value: k.connectedPages ?? 0,
-      target: 'pages',
-      visualization: pages.length > 0 ? 'ring' : 'none',
-      progress: pages.length > 0 ? { value: activePagesList.length, max: pages.length } : null,
-      comparisonLabel: pages.length > 0 ? `${activePagesList.length}/${pages.length} active` : 'No pages yet',
-      chartColor: 'teal',
-    },
-    {
-      title: 'Published Today',
-      value: k.postsPublishedToday ?? 0,
-      target: 'queue',
-      visualization: dailyPostTarget > 0 ? 'ring' : hasPublishedHistory ? 'bar' : 'none',
-      progress: dailyPostTarget > 0 ? { value: k.postsPublishedToday ?? 0, max: dailyPostTarget } : null,
-      series: trends.publishedDaily,
-      comparisonLabel: dailyPostTarget > 0 ? `Goal ${dailyPostTarget}/day` : 'Daily output',
-      chartColor: 'cyan',
-    },
-    {
-      title: 'Awaiting Approval',
-      value: k.awaitingApproval ?? 0,
-      target: 'queue',
-      tone: (k.awaitingApproval ?? 0) > 0 ? 'warning' : 'default',
-      visualization: totalPipeline > 0 ? 'progress' : 'none',
-      progress: totalPipeline > 0 ? { value: k.awaitingApproval ?? 0, max: totalPipeline, label: 'Review share' } : null,
-      comparisonLabel: totalPipeline > 0 ? `${totalPipeline} in pipeline` : 'Queue clear',
-      chartColor: (k.awaitingApproval ?? 0) > 0 ? 'warning' : 'teal',
-    },
-    {
-      title: 'Scheduled Posts',
-      value: k.scheduledPosts ?? 0,
-      target: 'calendar',
-      visualization: weeklyPostTarget > 0 ? 'progress' : 'none',
-      progress: weeklyPostTarget > 0 ? { value: k.scheduledPosts ?? 0, max: weeklyPostTarget, label: '7d coverage' } : null,
-      comparisonLabel: weeklyPostTarget > 0 ? `Goal ${weeklyPostTarget}/7d` : 'Queued schedule',
-      chartColor: 'teal',
-    },
-    {
-      title: 'Trending Topics',
-      value: k.trendingTopics ?? 0,
-      target: 'trending',
-      visualization: 'bar',
-      series: trends.topicsDaily,
-      changePct: computeSeriesChangePct(trends.topicsDaily),
-      comparisonLabel: (trends.topicsDaily?.length ?? 0) >= 2 ? 'Recent vs prior' : 'Tracked topics',
-      chartColor: 'cyan',
-    },
-    {
-      title: 'Incoming Comments',
-      value: k.incomingComments ?? 0,
-      target: 'inbox',
-      visualization: 'bar',
-      series: trends.commentsDaily,
-      changePct: computeSeriesChangePct(trends.commentsDaily),
-      comparisonLabel: (trends.commentsDaily?.length ?? 0) >= 2 ? 'Recent vs prior' : 'Captured threads',
-      chartColor: 'teal',
-    },
-    {
-      title: 'AI Replies Sent',
-      value: k.aiReplies ?? 0,
-      target: 'inbox',
-      visualization: (k.incomingComments ?? 0) > 0 ? 'ring' : (trends.aiRepliesDaily?.length ?? 0) >= 2 ? 'sparkline' : 'none',
-      progress: (k.incomingComments ?? 0) > 0 ? { value: k.aiReplies ?? 0, max: k.incomingComments ?? 0 } : null,
-      series: trends.aiRepliesDaily,
-      comparisonLabel: (k.incomingComments ?? 0) > 0 ? 'Comment coverage' : 'Autonomous replies',
-      chartColor: 'teal',
-    },
-    {
-      title: 'New Leads',
-      value: k.newLeads ?? 0,
-      target: 'leads',
-      visualization: hasLeadsHistory ? 'bar' : totalLeadsCount > 0 ? 'progress' : 'none',
-      series: trends.leadsDaily,
-      progress: totalLeadsCount > 0 ? { value: k.newLeads ?? 0, max: totalLeadsCount, label: 'New share' } : null,
-      changePct: computeSeriesChangePct(trends.leadsDaily),
-      comparisonLabel: totalLeadsCount > 0 ? `${totalLeadsCount} total leads` : 'Lead pipeline',
-      chartColor: 'cyan',
-    },
-    {
-      title: 'Publishing Failures',
-      value: k.publishingFailures ?? 0,
-      target: 'queue',
-      tone: (k.publishingFailures ?? 0) > 0 ? 'danger' : 'success',
-      visualization: totalPublishAttempts > 0 ? 'progress' : 'none',
-      progress:
-        totalPublishAttempts > 0
-          ? { value: k.publishingFailures ?? 0, max: totalPublishAttempts, label: 'Fail rate' }
-          : null,
-      comparisonLabel: totalPublishAttempts > 0 ? `${totalPublishAttempts} attempts` : 'No attempts yet',
-      chartColor: (k.publishingFailures ?? 0) > 0 ? 'danger' : 'teal',
-    },
-    {
-      title: 'Overall Engagement',
-      value: k.overallEngagement ?? 0,
-      target: 'analytics',
-      visualization: 'sparkline',
-      series: engSeries,
-      changePct: computeSeriesChangePct(engSeries),
-      comparisonLabel: engSeries.length >= 2 ? `${engSeries.length}d trend` : 'Total interactions',
-      chartColor: 'cyan',
-    },
-  ];
+
+  const attentionItems: Array<{ label: string; count: number; target: NavSection; severity: 'critical' | 'warning' | 'info' }> = (
+    [
+      { label: 'posts awaiting approval', count: k.awaitingApproval ?? 0, target: 'queue', severity: 'warning' },
+      { label: 'escalated conversations', count: data?.escalatedConversations?.length ?? 0, target: 'inbox', severity: 'critical' },
+      { label: 'publishing failures', count: k.publishingFailures ?? 0, target: 'queue', severity: 'critical' },
+      { label: 'new leads', count: k.newLeads ?? 0, target: 'leads', severity: 'info' },
+    ] as Array<{ label: string; count: number; target: NavSection; severity: 'critical' | 'warning' | 'info' }>
+  ).filter((i) => i.count > 0);
 
   return (
     <div className="space-y-8">
@@ -233,7 +159,30 @@ export const DashboardView: React.FC<{
             Real-time operational metrics across all authorized Facebook Pages.
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('studio')}
+            className="btn-primary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>New Post</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('research')}
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span>Research</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('queue')}
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+          >
+            <span>Review Queue</span>
+          </button>
           <button
             type="button"
             onClick={load}
@@ -249,6 +198,23 @@ export const DashboardView: React.FC<{
         <div className="px-4 py-3 rounded-xl banner-error text-sm">
           {error}
         </div>
+      )}
+
+      {attentionItems.length > 0 && (
+        <button
+          type="button"
+          onClick={() => onNavigate(attentionItems[0].target)}
+          className={`w-full text-left px-4 py-3 rounded-xl border text-sm flex flex-wrap items-center gap-x-4 gap-y-1 cursor-pointer transition-colors ${
+            attentionItems.some((i) => i.severity === 'critical')
+              ? 'banner-error border-[var(--status-error-border)]'
+              : 'banner-warning border-[var(--status-warning-border)]'
+          }`}
+        >
+          <span className="font-semibold">⚠ {attentionItems.reduce((s, i) => s + i.count, 0)} items need attention</span>
+          <span className="text-[var(--text-secondary)]">
+            {attentionItems.map((i) => `${i.count} ${i.label}`).join(' · ')} — click to review
+          </span>
+        </button>
       )}
 
       {pages.length === 0 && (
@@ -271,96 +237,228 @@ export const DashboardView: React.FC<{
         </div>
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3.5 items-stretch">
-        {metricCards.map((m) => (
-          <KpiCard
-            key={m.title}
-            title={m.title}
-            value={m.value}
-            tone={m.tone}
-            visualization={m.visualization}
-            series={m.series}
-            progress={m.progress}
-            changePct={m.changePct}
-            comparisonLabel={m.comparisonLabel}
-            chartColor={m.chartColor}
-            onClick={() => onNavigate(m.target)}
-          />
+      {/* Essential stats strip — compact cards with sparklines + progress */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {[
+          {
+            label: 'Published Today',
+            value: k.postsPublishedToday ?? 0,
+            target: 'queue' as NavSection,
+            series: trends.publishedDaily,
+            progress: dailyPostTarget > 0 ? { value: k.postsPublishedToday ?? 0, max: dailyPostTarget, label: `${k.postsPublishedToday ?? 0}/${dailyPostTarget} goal` } : null,
+          },
+          {
+            label: 'Awaiting Approval',
+            value: k.awaitingApproval ?? 0,
+            target: 'queue' as NavSection,
+            series: undefined,
+            warn: (k.awaitingApproval ?? 0) > 0,
+            progress: totalPipeline > 0 ? { value: k.awaitingApproval ?? 0, max: totalPipeline, label: 'pipeline share' } : null,
+          },
+          {
+            label: 'Scheduled',
+            value: k.scheduledPosts ?? 0,
+            target: 'calendar' as NavSection,
+            series: undefined,
+            progress: weeklyPostTarget > 0 ? { value: k.scheduledPosts ?? 0, max: weeklyPostTarget, label: '7d coverage' } : null,
+          },
+          {
+            label: 'Engagement',
+            value: Number(k.overallEngagement ?? 0).toLocaleString(),
+            target: 'analytics' as NavSection,
+            series: engSeries,
+            progress: null,
+          },
+        ].map((s) => (
+          <button
+            key={s.label}
+            type="button"
+            onClick={() => onNavigate(s.target)}
+            className="surface-card rounded-xl px-4 py-3 text-left cursor-pointer hover:border-[var(--accent-cyan)]/40 transition-colors"
+          >
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">{s.label}</div>
+              {s.series && s.series.length >= 2 && (
+                <svg width="56" height="20" className="shrink-0 opacity-80">
+                  <polyline
+                    fill="none"
+                    stroke="var(--accent-cyan)"
+                    strokeWidth="1.5"
+                    points={sparklinePoints(s.series)}
+                  />
+                </svg>
+              )}
+            </div>
+            <div className={`text-xl font-semibold tabular-nums mt-1 ${(s as any).warn ? 'text-[var(--status-warning-text)]' : 'text-[var(--text-primary)]'}`}>
+              {s.value}
+            </div>
+            {s.progress && (
+              <div className="mt-2">
+                <div className="h-1 rounded-full bg-[var(--bg-inset)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[var(--accent-cyan)] transition-all"
+                    style={{ width: `${Math.min(100, (s.progress.value / Math.max(s.progress.max, 1)) * 100)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] text-[var(--text-muted)] mt-1 tabular-nums">{s.progress.label}</div>
+              </div>
+            )}
+          </button>
         ))}
       </div>
 
+      {/* AI Marketing Director + Action Center */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-8 surface-card rounded-2xl p-6">
-          <div className="flex items-center justify-between mb-4">
+        <div className="lg:col-span-7 surface-card rounded-2xl p-5">
+          <div className="flex items-center justify-between mb-3">
             <div>
-              <h2 className="text-base font-semibold text-[var(--text-primary)]">Reach &amp; Engagement Velocity</h2>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5">Aggregated performance across connected Pages</p>
+              <h3 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[var(--accent-cyan)]" />
+                AI Marketing Director
+              </h3>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                Insights from live workspace data{data?.generatedAt ? ` · updated ${new Date(data.generatedAt).toLocaleTimeString()}` : ''}
+              </p>
             </div>
             <button
               type="button"
-              onClick={() => onNavigate('analytics')}
+              onClick={() => onNavigate('director')}
               className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
             >
-              Full Analytics
+              Open Director
             </button>
           </div>
-          <EngagementChart data={data?.engagementSeries ?? []} />
+          {(data?.insights ?? []).length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)] py-4">No insights yet — connect a Page and generate content to see recommendations.</p>
+          ) : (
+            <ul className="space-y-2">
+              {(data?.insights ?? []).map((ins, i) => (
+                <li key={i} className="flex items-start gap-2.5 text-xs">
+                  <span className={`mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${
+                    ins.severity === 'critical' ? 'bg-[var(--status-error)]' : ins.severity === 'warning' ? 'bg-[var(--status-warning)]' : 'bg-[var(--accent-cyan)]'
+                  }`} />
+                  <span className="text-[var(--text-secondary)] leading-relaxed">{ins.text}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
 
-        <div className="lg:col-span-4 space-y-6">
-          <div className="surface-card rounded-2xl p-5">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">Approval Queue</h3>
-              <button
-                type="button"
-                onClick={() => onNavigate('queue')}
-                className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
-              >
-                Review All
-              </button>
-            </div>
-            {(data?.recentApprovals ?? []).length === 0 ? (
-              <p className="text-xs text-[var(--text-muted)] py-4">No posts waiting for manual approval.</p>
-            ) : (
-              <div className="divide-y divide-[var(--border-subtle)]">
-                {data?.recentApprovals.map((item) => (
-                  <div key={item.id} className="py-2.5">
-                    <div className="text-xs font-medium text-[var(--text-primary)] line-clamp-1">{item.headline}</div>
-                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                      {item.page_name} · {item.word_count} words
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+        <div className="lg:col-span-5 surface-card rounded-2xl p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Action Center</h3>
+            <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+              {attentionItems.reduce((s, i) => s + i.count, 0)} open
+            </span>
           </div>
+          <div className="space-y-1.5">
+            {[
+              { label: 'Posts awaiting approval', count: data?.actionItems ? k.awaitingApproval ?? 0 : 0, target: 'queue' as NavSection },
+              { label: 'Comments awaiting reply', count: data?.actionItems?.pendingComments ?? 0, target: 'inbox' as NavSection },
+              { label: 'Escalated conversations', count: data?.escalatedConversations?.length ?? 0, target: 'inbox' as NavSection },
+              { label: 'New leads', count: data?.actionItems?.newLeads ?? 0, target: 'leads' as NavSection },
+              { label: 'Failed jobs today', count: data?.actionItems?.failedJobsToday ?? 0, target: 'automation' as NavSection },
+              { label: 'Expiring tokens (7d)', count: data?.actionItems?.expiringTokens ?? 0, target: 'integrations' as NavSection },
+            ].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => onNavigate(item.target)}
+                className="w-full flex items-center justify-between px-3 py-2 rounded-lg hover:bg-[var(--bg-hover)]/60 transition-colors text-left cursor-pointer"
+              >
+                <span className="text-xs text-[var(--text-secondary)]">{item.label}</span>
+                <span className={`text-xs font-semibold tabular-nums ${item.count > 0 ? 'text-[var(--status-warning-text)]' : 'text-[var(--text-muted)]'}`}>
+                  {item.count}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
 
-          <div className="surface-card rounded-2xl p-5">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">Safety Escalations</h3>
-              <button
-                type="button"
-                onClick={() => onNavigate('inbox')}
-                className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
-              >
-                Open Inbox
-              </button>
+      {/* Performance Overview */}
+      <div className="surface-card rounded-2xl p-6">
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">Performance Overview</h2>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">Reach, impressions and engagement — last 14 days</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('analytics')}
+            className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
+          >
+            Full Analytics
+          </button>
+        </div>
+        <EngagementChart data={data?.engagementSeries ?? []} />
+      </div>
+
+      {/* Content Calendar Preview + Top Performing Content */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-5 surface-card rounded-2xl p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Content Calendar Preview</h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('calendar')}
+              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
+            >
+              Full Calendar
+            </button>
+          </div>
+          {(data?.upcomingSchedule ?? []).length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)] py-4">No upcoming scheduled posts in the next 7 days.</p>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {(data?.upcomingSchedule ?? []).map((s) => (
+                <div key={s.id} className="py-2.5">
+                  <div className="text-xs font-medium text-[var(--text-primary)] line-clamp-1">{s.headline || 'Untitled post'}</div>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                    {s.page_name} · {new Date(s.scheduled_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                    {s.requires_approval ? ' · needs approval' : ''}
+                  </div>
+                </div>
+              ))}
             </div>
-            {(data?.escalatedConversations ?? []).length === 0 ? (
-              <p className="text-xs text-[var(--text-muted)] py-4">No escalated conversations requiring human review.</p>
-            ) : (
-              <div className="divide-y divide-[var(--border-subtle)]">
-                {data?.escalatedConversations.map((c) => (
-                  <div key={c.id} className="py-2.5">
-                    <div className="text-xs font-medium text-[var(--status-warning-text)]">{c.participant_name}</div>
-                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                      {c.page_name} · {c.escalation_reason || 'Flagged by safety policy'}
+          )}
+        </div>
+
+        <div className="lg:col-span-7 surface-card rounded-2xl p-5">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Top Performing Content</h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('studio')}
+              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
+            >
+              Content Studio
+            </button>
+          </div>
+          {(data?.topPosts ?? []).length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)] py-4">No published posts with performance data yet.</p>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {(data?.topPosts ?? []).map((p, i) => {
+                const engagement = Number(p.likes || 0) + Number(p.comments || 0) + Number(p.shares || 0);
+                const hasMetrics = engagement > 0;
+                return (
+                  <div key={p.id} className="py-2.5 flex items-start gap-3">
+                    <span className="text-xs font-bold text-[var(--text-muted)] tabular-nums w-4 pt-0.5">{i + 1}</span>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-medium text-[var(--text-primary)] line-clamp-1">{p.headline || 'Untitled post'}</div>
+                      <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                        {p.page_name} · {p.content_category || 'post'}
+                        {hasMetrics && (
+                          <span className="text-[var(--accent-teal)]"> · {engagement} engagements</span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
@@ -440,6 +538,8 @@ export const PagesView: React.FC<{
   const [saving, setSaving] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [brandProposal, setBrandProposal] = useState<Record<string, any> | null>(null);
+  const [brandBusy, setBrandBusy] = useState(false);
 
   const [profileForm, setProfileForm] = useState({
     niche: '',
@@ -451,6 +551,12 @@ export const PagesView: React.FC<{
     brandVoice: '',
     contentCategories: '',
     topicsToAvoid: '',
+    businessDescription: '',
+    productsServices: '',
+    brandPersonality: '',
+    forbiddenPhrases: '',
+    preferredHashtags: '',
+    competitorRefs: '',
     postingFrequencyPerDay: 2,
     targetWordCountMin: 300,
     targetWordCountMax: 400,
@@ -515,6 +621,7 @@ export const PagesView: React.FC<{
         api.get<{ learnedPatterns: string[]; feedbackHistory: any[] }>(`/api/pages/${id}/learning`),
       ]);
       setDetail(res);
+      setBrandProposal(res.profile?.auto_profile_json ? JSON.parse(res.profile.auto_profile_json) : null);
       setKnowledgeItems(kbRes.items);
       setLearningData({
         learnedPatterns: learnRes.learnedPatterns || [],
@@ -533,6 +640,12 @@ export const PagesView: React.FC<{
         brandVoice: p.brand_voice || '',
         contentCategories: JSON.parse(p.content_categories_json || '[]').join(', '),
         topicsToAvoid: JSON.parse(p.topics_to_avoid_json || '[]').join(', '),
+        businessDescription: p.business_description || '',
+        productsServices: JSON.parse(p.products_services_json || '[]').join(', '),
+        brandPersonality: p.brand_personality || '',
+        forbiddenPhrases: JSON.parse(p.forbidden_phrases_json || '[]').join(', '),
+        preferredHashtags: JSON.parse(p.preferred_hashtags_json || '[]').join(', '),
+        competitorRefs: JSON.parse(p.competitor_refs_json || '[]').join(', '),
         postingFrequencyPerDay: p.posting_frequency_per_day ?? 2,
         targetWordCountMin: p.target_word_count_min ?? 300,
         targetWordCountMax: p.target_word_count_max ?? 400,
@@ -556,6 +669,35 @@ export const PagesView: React.FC<{
     if (activeId === page.id) await loadDetail(page.id);
   };
 
+  const handleBrandAnalyze = async () => {
+    if (!activeId) return;
+    setBrandBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await api.post<{ proposal: Record<string, any> }>(`/api/pages/${activeId}/brand-profile/analyze`, {});
+      setBrandProposal(res.proposal);
+      setStatusMsg(`Brand profile detected from ${res.proposal.sampleSize} posts (${res.proposal.confidence} confidence) — review below, then Apply if correct.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBrandBusy(false);
+    }
+  };
+
+  const handleBrandApply = async () => {
+    if (!activeId) return;
+    setBrandBusy(true);
+    try {
+      const res = await api.post<{ applied: string[] }>(`/api/pages/${activeId}/brand-profile/apply`, {});
+      setStatusMsg(`Applied detected profile: ${res.applied.join(', ')}.`);
+      await loadDetail(activeId);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBrandBusy(false);
+    }
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeId) return;
@@ -566,6 +708,12 @@ export const PagesView: React.FC<{
         ...profileForm,
         contentCategories: profileForm.contentCategories.split(',').map((s) => s.trim()).filter(Boolean),
         topicsToAvoid: profileForm.topicsToAvoid.split(',').map((s) => s.trim()).filter(Boolean),
+        businessDescription: profileForm.businessDescription,
+        productsServices: profileForm.productsServices.split(',').map((s) => s.trim()).filter(Boolean),
+        brandPersonality: profileForm.brandPersonality,
+        forbiddenPhrases: profileForm.forbiddenPhrases.split(',').map((s) => s.trim()).filter(Boolean),
+        preferredHashtags: profileForm.preferredHashtags.split(',').map((s) => s.trim()).filter(Boolean),
+        competitorRefs: profileForm.competitorRefs.split(',').map((s) => s.trim()).filter(Boolean),
       });
       await onRefreshPages();
       await loadDetail(activeId);
@@ -906,7 +1054,57 @@ export const PagesView: React.FC<{
                   className="app-input w-full px-3 py-2 rounded-lg text-sm"
                 />
               </div>
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Description</label>
+                  <input
+                    value={profileForm.businessDescription}
+                    onChange={(e) => setProfileForm({ ...profileForm, businessDescription: e.target.value })}
+                    className="app-input w-full px-3 py-2 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Brand Personality</label>
+                  <input
+                    value={profileForm.brandPersonality}
+                    onChange={(e) => setProfileForm({ ...profileForm, brandPersonality: e.target.value })}
+                    className="app-input w-full px-3 py-2 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Products &amp; Services (comma separated)</label>
+                  <input
+                    value={profileForm.productsServices}
+                    onChange={(e) => setProfileForm({ ...profileForm, productsServices: e.target.value })}
+                    className="app-input w-full px-3 py-2 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Preferred Hashtags (comma separated)</label>
+                  <input
+                    value={profileForm.preferredHashtags}
+                    onChange={(e) => setProfileForm({ ...profileForm, preferredHashtags: e.target.value })}
+                    className="app-input w-full px-3 py-2 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Forbidden Phrases (comma separated — hard block)</label>
+                  <input
+                    value={profileForm.forbiddenPhrases}
+                    onChange={(e) => setProfileForm({ ...profileForm, forbiddenPhrases: e.target.value })}
+                    className="app-input w-full px-3 py-2 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Competitor References (comma separated)</label>
+                  <input
+                    value={profileForm.competitorRefs}
+                    onChange={(e) => setProfileForm({ ...profileForm, competitorRefs: e.target.value })}
+                    className="app-input w-full px-3 py-2 rounded-lg text-sm"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs text-[var(--text-secondary)] mb-1">Posts/Day</label>
                   <input
@@ -941,7 +1139,7 @@ export const PagesView: React.FC<{
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs text-[var(--text-secondary)] mb-1">Thumbnail Style</label>
                   <select
@@ -965,7 +1163,41 @@ export const PagesView: React.FC<{
               </div>
             </div>
 
-            <div className="flex justify-end">
+            {brandProposal && (
+              <div className="rounded-xl border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/5 p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    Detected Brand Profile ({brandProposal.confidence} confidence, {brandProposal.sampleSize} posts)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleBrandApply()}
+                    disabled={brandBusy}
+                    className="text-[11px] px-2.5 py-1 rounded-lg bg-[var(--color-accent)] text-white font-medium disabled:opacity-50"
+                  >
+                    Apply to Profile
+                  </button>
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)] space-y-1">
+                  {brandProposal.writingStyle && <div><span className="text-[var(--text-muted)]">Style:</span> {brandProposal.writingStyle}</div>}
+                  {brandProposal.tone && <div><span className="text-[var(--text-muted)]">Tone:</span> {brandProposal.tone}</div>}
+                  {brandProposal.captionStructure && <div><span className="text-[var(--text-muted)]">Structure:</span> {brandProposal.captionStructure}</div>}
+                  {Array.isArray(brandProposal.vocabulary) && brandProposal.vocabulary.length > 0 && (
+                    <div><span className="text-[var(--text-muted)]">Vocabulary:</span> {brandProposal.vocabulary.slice(0, 12).join(', ')}</div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => void handleBrandAnalyze()}
+                disabled={brandBusy}
+                className="text-xs px-3 py-2 rounded-lg border border-[var(--border-color)] hover:border-[var(--color-accent)]/40 disabled:opacity-50"
+              >
+                {brandBusy ? 'Analyzing…' : 'Detect Brand Voice from Posts'}
+              </button>
               <button
                 type="submit"
                 disabled={saving}

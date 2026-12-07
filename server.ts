@@ -9,6 +9,7 @@ import { completeMetaOAuthCallback, MetaOAuthError, validateMetaStartupConfig } 
 import { handleMetaWebhookEvent, handleMetaWebhookVerify } from './src/server/meta/webhookHandler.ts';
 import { rateLimitMiddleware, securityHeadersMiddleware } from './src/server/middleware/security.ts';
 import { startBackgroundWorker, stopBackgroundWorker } from './src/server/jobs/worker.ts';
+import { MEDIA_DIR, ensureMediaDir, resolveMediaPath } from './src/server/mediaStore.ts';
 
 function escapeHtml(input: string): string {
   return String(input)
@@ -21,6 +22,13 @@ function escapeHtml(input: string): string {
 
 function serializeForScript(payload: unknown): string {
   return JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+}
+
+// Desktop (Tauri) OAuth return path: the system browser has no window.opener,
+// so hand the result back to the app through the registered meridian:// scheme.
+function deepLinkUrlForPayload(payload: unknown): string {
+  const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `meridian://meta-oauth?d=${b64}`;
 }
 
 export function registerMetaCallbackRoutes(app: express.Express) {
@@ -65,7 +73,7 @@ export function registerMetaCallbackRoutes(app: express.Express) {
         window.opener.postMessage(payload, '*');
         setTimeout(function () { window.close(); }, 350);
       } else {
-        window.location.href = '/';
+        window.location.href = ${JSON.stringify(deepLinkUrlForPayload(payload))};
       }
     })();
   </script>
@@ -94,6 +102,8 @@ export function registerMetaCallbackRoutes(app: express.Express) {
       if (window.opener) {
         window.opener.postMessage(payload, '*');
         setTimeout(function () { window.close(); }, 1400);
+      } else {
+        window.location.href = ${JSON.stringify(deepLinkUrlForPayload(payload))};
       }
     })();
   </script>
@@ -130,20 +140,19 @@ export async function createAppServer() {
   registerMetaCallbackRoutes(app);
 
   // Confined media serving route for generated thumbnails & uploaded brand assets
-  const mediaRoot = path.resolve(process.cwd(), 'data', 'media');
-  fs.mkdirSync(mediaRoot, { recursive: true });
+  const mediaRoot = MEDIA_DIR;
+  ensureMediaDir();
   app.get('/api/media/:filename', (req, res) => {
-    const filename = path.basename(String(req.params.filename || ''));
-    const resolved = path.resolve(mediaRoot, filename);
-    if (!resolved.startsWith(mediaRoot + path.sep) || !fs.existsSync(resolved)) {
+    const mediaPath = resolveMediaPath(String(req.params.filename || ''));
+    if (!mediaPath || !fs.existsSync(mediaPath)) {
       res.status(404).json({ error: 'Media asset not found' });
       return;
     }
-    if (resolved.endsWith('.svg')) {
+    if (mediaPath.endsWith('.svg')) {
       res.setHeader('Content-Type', 'image/svg+xml');
       res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:");
     }
-    res.sendFile(resolved);
+    res.sendFile(mediaPath);
   });
 
   // Main API router

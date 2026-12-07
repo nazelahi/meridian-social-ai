@@ -13,6 +13,11 @@ import {
 import { ApiClient } from '../api.ts';
 import { MetaConnectionDTO } from '../../shared/types.ts';
 import { FacebookPageSelectorModal } from './FacebookPageSelectorModal.tsx';
+import { isTauri, openExternalLink } from '../adapters/platformAdapter.ts';
+import {
+  consumePendingMetaOAuthResult,
+  META_OAUTH_PAYLOAD_EVENT,
+} from '../metaOAuthBridge.ts';
 
 interface FacebookConnectionsPanelProps {
   api: ApiClient;
@@ -48,61 +53,85 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
   const cfg = statusData?.config ?? {};
   const connections: MetaConnectionDTO[] = statusData?.connections ?? [];
   const liveConnections = connections.filter((c) => c.status !== 'DISCONNECTED');
+  const scopeCoverage = statusData?.scopeCoverage;
+  const unavailableFeatures: Array<{ featureId: string; label: string; missingScopes: string[] }> =
+    scopeCoverage?.unavailableFeatures ?? [];
+  const coreFeaturesUnavailable = unavailableFeatures.filter(
+    (f) => f.featureId !== 'business_portfolio'
+  );
 
   useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      const originAllowed =
-        event.origin === window.location.origin ||
-        event.origin.endsWith('.run.app') ||
-        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(event.origin);
-      if (!originAllowed) return;
-
-      if (event.data?.type === 'META_OAUTH_SUCCESS') {
-        const discovered = Number(event.data.pagesDiscovered || 0);
-        const declined: string[] = Array.isArray(event.data.declinedScopes) ? event.data.declinedScopes : [];
+    const handleOAuthPayload = (data: any) => {
+      if (data?.type === 'META_OAUTH_SUCCESS') {
+        const discovered = Number(data.pagesDiscovered || 0);
+        const declined: string[] = Array.isArray(data.declinedScopes) ? data.declinedScopes : [];
         if (discovered === 0) {
           setBanner({
             tone: 'warning',
             code: 'NO_ELIGIBLE_PAGES',
             recoverableAction: 'reauthorize',
-            text: `Signed in as ${event.data.metaUserName || 'Facebook User'}, but Meta returned 0 eligible Pages. Ensure you manage a Page and granted pages_show_list.`,
+            text: `Signed in as ${data.metaUserName || 'Facebook User'}, but Meta returned 0 eligible Pages. Ensure you manage a Page and granted pages_show_list.`,
           });
         } else if (declined.length > 0) {
           setBanner({
             tone: 'warning',
             code: 'MISSING_PERMISSIONS',
             recoverableAction: 'reauthorize',
-            text: `Connected ${event.data.metaUserName}. Some permissions were declined (${declined.join(', ')}). Select your Pages below.`,
+            text: `Connected ${data.metaUserName}. Some permissions were declined (${declined.join(', ')}). Select your Pages below.`,
           });
         } else {
           setBanner({
             tone: 'success',
-            text: `Authenticated as ${event.data.metaUserName}. Discovered ${discovered} Page(s) — select which Pages to connect.`,
+            text: `Authenticated as ${data.metaUserName}. Discovered ${discovered} Page(s) — select which Pages to connect.`,
           });
         }
         void onReloadStatus();
         void onRefreshPages();
-        if (event.data.connectionId) {
-          setSelectorConnId(String(event.data.connectionId));
+        if (data.connectionId) {
+          setSelectorConnId(String(data.connectionId));
         }
-      } else if (event.data?.type === 'META_OAUTH_ERROR') {
+      } else if (data?.type === 'META_OAUTH_ERROR') {
         setBanner({
-          tone: event.data.code === 'USER_CANCELLED' ? 'info' : 'error',
-          code: event.data.code,
-          recoverableAction: event.data.recoverableAction,
-          text: event.data.error || 'Facebook authorization could not be completed.',
+          tone: data.code === 'USER_CANCELLED' ? 'info' : 'error',
+          code: data.code,
+          recoverableAction: data.recoverableAction,
+          text: data.error || 'Facebook authorization could not be completed.',
         });
       }
     };
 
+    // Web flow: popup posts the result back to this window.
+    const handleMessage = (event: MessageEvent) => {
+      const originAllowed =
+        event.origin === window.location.origin ||
+        event.origin.endsWith('.run.app') ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(event.origin);
+      if (!originAllowed) return;
+      handleOAuthPayload(event.data);
+    };
+
+    // Desktop flow: App.tsx decodes meridian://meta-oauth deep links globally
+    // and republishes them here as a normalized payload event — this panel may
+    // mount after the deep link arrived, so also drain any buffered result.
+    const handlePayloadEvent = (event: Event) => {
+      handleOAuthPayload((event as CustomEvent).detail);
+    };
+
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
+    window.addEventListener(META_OAUTH_PAYLOAD_EVENT, handlePayloadEvent);
+    const pending = consumePendingMetaOAuthResult();
+    if (pending) handleOAuthPayload(pending);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      window.removeEventListener(META_OAUTH_PAYLOAD_EVENT, handlePayloadEvent);
+    };
   }, []);
 
   const launchFacebookOAuth = async (options?: {
     authType?: 'standard' | 'rerequest';
     reconnectConnectionId?: string;
     includeBusinessManagement?: boolean;
+    preferClassicAuth?: boolean;
   }) => {
     setBanner(null);
     setConnecting(true);
@@ -111,13 +140,20 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
         authType: options?.authType || 'standard',
         reconnectConnectionId: options?.reconnectConnectionId,
         includeBusinessManagement: options?.includeBusinessManagement ?? includeBusiness,
+        preferClassicAuth: options?.preferClassicAuth ?? false,
       });
-      const popup = window.open(res.url, 'meta_oauth_popup', 'width=660,height=760');
-      if (!popup) {
-        setBanner({
-          tone: 'warning',
-          text: 'Popup window was blocked by your browser. Allow popups for this site and click Continue with Facebook again.',
-        });
+      if (isTauri()) {
+        // Desktop: hand off to the system browser; the localhost callback page
+        // deep-links the result back into this app via meridian://.
+        await openExternalLink(res.url);
+      } else {
+        const popup = window.open(res.url, 'meta_oauth_popup', 'width=660,height=760');
+        if (!popup) {
+          setBanner({
+            tone: 'warning',
+            text: 'Popup window was blocked by your browser. Allow popups for this site and click Continue with Facebook again.',
+          });
+        }
       }
     } catch (err: any) {
       setBanner({
@@ -219,6 +255,32 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
         </div>
       )}
 
+      {/* Scope coverage notice: granted permissions don't cover all features */}
+      {liveConnections.length > 0 && coreFeaturesUnavailable.length > 0 && (
+        <div className="px-4 py-3.5 rounded-xl banner-warning text-xs flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold">Some features are unavailable due to missing Facebook permissions</div>
+              <div className="mt-1 opacity-95">
+                {coreFeaturesUnavailable.map((f) => f.label).join(', ')} — missing scopes:{' '}
+                <span className="font-mono">
+                  {Array.from(new Set(coreFeaturesUnavailable.flatMap((f) => f.missingScopes))).join(', ')}
+                </span>
+                . Reauthorize with Facebook to grant the full permission set.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void launchFacebookOAuth({ authType: 'rerequest' })}
+            className="btn-accent-subtle px-3 py-1 rounded-lg font-medium cursor-pointer shrink-0"
+          >
+            Reauthorize Permissions
+          </button>
+        </div>
+      )}
+
       {banner && (
         <div
           className={`px-4 py-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-3 ${
@@ -285,7 +347,7 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-col items-end gap-1.5 shrink-0">
           <button
             type="button"
             disabled={connecting}
@@ -295,6 +357,17 @@ export const FacebookConnectionsPanel: React.FC<FacebookConnectionsPanelProps> =
             <FacebookGlyph className="w-4 h-4" />
             <span>{connecting ? 'Opening Facebook...' : 'Continue with Facebook'}</span>
           </button>
+          {cfg.loginForBusinessEnabled && liveConnections.length === 0 && (
+            <button
+              type="button"
+              disabled={connecting}
+              onClick={() => void launchFacebookOAuth({ authType: 'standard', preferClassicAuth: true })}
+              className="text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-cyan)] underline underline-offset-2 cursor-pointer disabled:opacity-50"
+              title="Bypass the Facebook Login for Business configuration and use the standard permission dialog"
+            >
+              Having trouble? Try standard Facebook Login
+            </button>
+          )}
         </div>
       </div>
 

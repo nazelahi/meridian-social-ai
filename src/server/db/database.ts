@@ -171,8 +171,8 @@ const MIGRATIONS: Migration[] = [
         content_categories_json TEXT NOT NULL DEFAULT '["Industry News", "How-To Guides", "Expert Insights"]',
         topics_to_avoid_json TEXT NOT NULL DEFAULT '["Unverified rumors", "Partisan politics"]',
         posting_frequency_per_day INTEGER NOT NULL DEFAULT 2,
-        target_word_count_min INTEGER NOT NULL DEFAULT 300,
-        target_word_count_max INTEGER NOT NULL DEFAULT 400,
+        target_word_count_min INTEGER NOT NULL DEFAULT 60,
+        target_word_count_max INTEGER NOT NULL DEFAULT 140,
         historical_posts_summary TEXT NOT NULL DEFAULT '',
         successful_patterns_json TEXT NOT NULL DEFAULT '[]',
         automation_settings_json TEXT NOT NULL DEFAULT '{"requireApprovalForBreakingNews":true,"requireApprovalForSensitiveTopics":true,"minCredibilityScore":70,"minRelevanceScore":65}',
@@ -1106,29 +1106,48 @@ const MIGRATIONS: Migration[] = [
   },
   {
     version: 7,
-    name: 'hybrid_sqlite_supabase_sync_engine',
+    name: 'duplicate_content_detection_engine',
     sql: `
-      CREATE TABLE IF NOT EXISTS sync_queue (
+      CREATE TABLE IF NOT EXISTS content_fingerprints (
         id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-        table_name TEXT NOT NULL,
-        record_id TEXT NOT NULL,
-        operation TEXT NOT NULL CHECK (operation IN ('INSERT', 'UPDATE', 'DELETE')),
-        payload_json TEXT NOT NULL DEFAULT '{}',
-        status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
-        error_message TEXT,
+        content_id TEXT NOT NULL UNIQUE REFERENCES generated_content(id) ON DELETE CASCADE,
+        page_id TEXT REFERENCES facebook_pages(id) ON DELETE SET NULL,
+        normalized_text_hash TEXT NOT NULL,
+        semantic_fingerprint TEXT NOT NULL DEFAULT '[]',
+        image_fingerprint TEXT,
+        video_fingerprint TEXT,
+        content_type TEXT NOT NULL DEFAULT 'post',
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        processed_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS hybrid_sync_state (
-        workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-        sync_status TEXT NOT NULL DEFAULT 'ONLINE' CHECK (sync_status IN ('IDLE', 'SYNCING', 'ONLINE', 'OFFLINE', 'ERROR')),
-        last_error TEXT,
-        last_synced_at TEXT,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
+      CREATE TABLE IF NOT EXISTS duplicate_check_results (
+        id TEXT PRIMARY KEY,
+        content_id TEXT NOT NULL,
+        matched_content_id TEXT,
+        matched_page_id TEXT,
+        detection_type TEXT NOT NULL,
+        similarity_score INTEGER NOT NULL DEFAULT 0,
+        decision TEXT NOT NULL,
+        checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS publishing_idempotency (
+        id TEXT PRIMARY KEY,
+        publishing_job_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL,
+        external_post_id TEXT,
+        last_attempt_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_content_fingerprints_hash ON content_fingerprints(normalized_text_hash);
+      CREATE INDEX IF NOT EXISTS idx_content_fingerprints_page ON content_fingerprints(page_id);
+      CREATE INDEX IF NOT EXISTS idx_dup_results_content ON duplicate_check_results(content_id, checked_at);
+      CREATE INDEX IF NOT EXISTS idx_dup_results_matched ON duplicate_check_results(matched_content_id);
+      CREATE INDEX IF NOT EXISTS idx_pub_idem_job ON publishing_idempotency(publishing_job_id);
+      CREATE INDEX IF NOT EXISTS idx_pub_idem_key ON publishing_idempotency(idempotency_key);
     `,
   },
   {
@@ -1153,6 +1172,243 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE facebook_connections DROP COLUMN is_sandbox;
       ALTER TABLE facebook_pages DROP COLUMN is_sandbox;
       ALTER TABLE workspaces DROP COLUMN sandbox_mode;
+    `,
+  },
+  {
+    version: 13,
+    name: 'drop_supabase_sync_tables',
+    sql: `
+      DROP TABLE IF EXISTS sync_queue;
+      DROP TABLE IF EXISTS hybrid_sync_state;
+    `,
+  },
+  {
+    version: 14,
+    name: 'apple_intelligence_local_ai',
+    sql: `
+      ALTER TABLE workspaces ADD COLUMN local_ai_enabled INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE workspaces ADD COLUMN local_ai_agents_json TEXT NOT NULL DEFAULT '[]';
+    `,
+  },
+  {
+    version: 15,
+    name: 'local_ai_primary_mode',
+    sql: `
+      ALTER TABLE workspaces ADD COLUMN local_ai_mode TEXT NOT NULL DEFAULT 'selected';
+    `,
+  },
+  {
+    version: 16,
+    name: 'hot_path_indexes',
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_comments_conversation ON comments(conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_published_posts_ws_created ON published_posts(workspace_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_leads_ws_created ON leads(workspace_id, created_at DESC);
+    `,
+  },
+  {
+    version: 17,
+    name: 'comment_channel_for_messenger_dms',
+    sql: `
+      ALTER TABLE comments ADD COLUMN channel TEXT NOT NULL DEFAULT 'COMMENT';
+    `,
+  },
+  {
+    version: 18,
+    name: 'brand_brain_fields_and_cloud_fallback',
+    sql: `
+      ALTER TABLE page_intelligence_profiles ADD COLUMN business_description TEXT NOT NULL DEFAULT '';
+      ALTER TABLE page_intelligence_profiles ADD COLUMN products_services_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE page_intelligence_profiles ADD COLUMN brand_personality TEXT NOT NULL DEFAULT '';
+      ALTER TABLE page_intelligence_profiles ADD COLUMN forbidden_phrases_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE page_intelligence_profiles ADD COLUMN preferred_hashtags_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE page_intelligence_profiles ADD COLUMN competitor_refs_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE workspaces ADD COLUMN local_ai_cloud_fallback INTEGER NOT NULL DEFAULT 1;
+    `,
+  },
+  {
+    version: 19,
+    name: 'calendar_audience_similarity_phase_b',
+    sql: `
+      CREATE TABLE IF NOT EXISTS content_calendar_entries (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        entry_date TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'educational',
+        topic TEXT NOT NULL DEFAULT '',
+        objective TEXT NOT NULL DEFAULT '',
+        hook TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'PLANNED',
+        source TEXT NOT NULL DEFAULT 'AI',
+        content_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_calendar_page_date ON content_calendar_entries(page_id, entry_date);
+
+      CREATE TABLE IF NOT EXISTS audience_snapshots (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        period_start TEXT NOT NULL,
+        period_end TEXT NOT NULL,
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        segments_json TEXT NOT NULL DEFAULT '[]',
+        insights_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_audience_page ON audience_snapshots(page_id, created_at);
+    `,
+  },
+  {
+    version: 20,
+    name: 'backup_records',
+    sql: `
+      CREATE TABLE IF NOT EXISTS backup_records (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        file_size INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'OK',
+        integrity_ok INTEGER,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_backup_ws ON backup_records(workspace_id, created_at);
+    `,
+  },
+  {
+    version: 21,
+    name: 'daily_briefings',
+    sql: `
+      CREATE TABLE IF NOT EXISTS daily_briefings (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        page_id TEXT,
+        briefing_date TEXT NOT NULL,
+        summary_text TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(workspace_id, page_id, briefing_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_briefings_ws ON daily_briefings(workspace_id, briefing_date);
+    `,
+  },
+  {
+    version: 22,
+    name: 'growth_forecasts',
+    sql: `
+      CREATE TABLE IF NOT EXISTS growth_forecasts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        horizon_days INTEGER NOT NULL,
+        data_points INTEGER NOT NULL,
+        forecast_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'OK',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_growth_fc_page ON growth_forecasts(page_id, created_at);
+    `,
+  },
+  {
+    version: 23,
+    name: 'social_listening',
+    sql: `
+      CREATE TABLE IF NOT EXISTS social_listening_keywords (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        keyword TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(page_id, keyword)
+      );
+      CREATE TABLE IF NOT EXISTS social_listening_hits (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        keyword TEXT NOT NULL,
+        title TEXT NOT NULL,
+        link TEXT NOT NULL,
+        source_name TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        sentiment TEXT NOT NULL DEFAULT 'neutral',
+        published_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(page_id, link)
+      );
+      CREATE INDEX IF NOT EXISTS idx_listen_hits_page ON social_listening_hits(page_id, created_at);
+    `,
+  },
+  {
+    version: 24,
+    name: 'brand_profile_autolearn',
+    sql: `
+      ALTER TABLE page_intelligence_profiles ADD COLUMN auto_profile_json TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE page_intelligence_profiles ADD COLUMN auto_profile_at TEXT;
+    `,
+  },
+  {
+    version: 25,
+    name: 'macos_background_settings',
+    sql: `
+      ALTER TABLE workspaces ADD COLUMN start_in_background INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE workspaces ADD COLUMN native_notifications INTEGER NOT NULL DEFAULT 1;
+    `,
+  },
+  {
+    version: 26,
+    name: 'notification_quiet_hours',
+    sql: `
+      ALTER TABLE workspaces ADD COLUMN quiet_hours_start TEXT;
+      ALTER TABLE workspaces ADD COLUMN quiet_hours_end TEXT;
+    `,
+  },
+  {
+    version: 27,
+    name: 'short_form_word_count_defaults',
+    sql: `
+      UPDATE page_intelligence_profiles
+      SET target_word_count_min = 60, target_word_count_max = 140
+      WHERE target_word_count_min = 300 AND target_word_count_max = 400;
+    `,
+  },
+  {
+    version: 29,
+    name: 'engagement_autopilot_modes',
+    sql: `
+      ALTER TABLE facebook_pages ADD COLUMN engagement_comment_mode TEXT NOT NULL DEFAULT 'HYBRID';
+      ALTER TABLE facebook_pages ADD COLUMN engagement_messenger_mode TEXT NOT NULL DEFAULT 'HYBRID';
+    `,
+  },
+  {
+    version: 28,
+    name: 'unified_activity_events',
+    sql: `
+      CREATE TABLE IF NOT EXISTS activity_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'system',
+        page_id TEXT REFERENCES facebook_pages(id) ON DELETE SET NULL,
+        related_record_id TEXT,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        actor_name TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'INFO',
+        occurred_at TEXT NOT NULL DEFAULT (datetime('now')),
+        read_at TEXT,
+        dismissed_at TEXT,
+        idempotency_key TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(workspace_id, idempotency_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_activity_occurred ON activity_events(workspace_id, occurred_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_activity_type ON activity_events(workspace_id, event_type);
+      CREATE INDEX IF NOT EXISTS idx_activity_page ON activity_events(page_id);
+      CREATE INDEX IF NOT EXISTS idx_activity_related ON activity_events(related_record_id);
+      CREATE INDEX IF NOT EXISTS idx_activity_unread ON activity_events(workspace_id, read_at);
     `,
   },
 ];

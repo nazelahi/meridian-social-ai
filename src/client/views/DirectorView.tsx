@@ -10,6 +10,23 @@ const PROMPT_STARTERS = [
   'What content opportunities and focus areas should my Pages prioritize next week?',
 ];
 
+const FOLLOW_UPS = [
+  'Dig deeper into that.',
+  'Create content from this insight.',
+  'Which Page should I focus on first?',
+];
+
+// Minimal markdown-lite renderer: **bold** and line breaks (no external deps).
+function renderDirectorText(text: string) {
+  return text.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
+    part.startsWith('**') && part.endsWith('**') ? (
+      <strong key={i} className="font-semibold text-[var(--text-primary)]">{part.slice(2, -2)}</strong>
+    ) : (
+      <React.Fragment key={i}>{part}</React.Fragment>
+    )
+  );
+}
+
 export const DirectorView: React.FC<{
   api: ApiClient;
   pages: PageSummary[];
@@ -21,6 +38,7 @@ export const DirectorView: React.FC<{
   const [scopePageId, setScopePageId] = useState<string>(selectedPageId !== 'all' ? selectedPageId : '');
   const [input, setInput] = useState('');
   const [asking, setAsking] = useState(false);
+  const askCancelled = React.useRef(false);
   const [executingKey, setExecutingKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -54,6 +72,7 @@ export const DirectorView: React.FC<{
     const msg = (promptText ?? input).trim();
     if (!msg || asking) return;
     setAsking(true);
+    askCancelled.current = false;
     setFeedback(null);
     if (!promptText) setInput('');
     try {
@@ -62,14 +81,25 @@ export const DirectorView: React.FC<{
         scopePageId: scopePageId || null,
         message: msg,
       });
+      if (askCancelled.current) return;
       setActiveThreadId(res.threadId);
       await loadThreads();
       await loadThreadMessages(res.threadId);
     } catch (err: any) {
-      setFeedback(err.message);
+      if (!askCancelled.current) setFeedback(err.message);
     } finally {
       setAsking(false);
     }
+  };
+
+  const handleDeleteThread = async (threadId: string) => {
+    if (!window.confirm('Delete this Director session and its messages?')) return;
+    await api.del(`/api/director/threads/${threadId}`);
+    if (activeThreadId === threadId) {
+      setActiveThreadId(null);
+      setMessages([]);
+    }
+    await loadThreads();
   };
 
   const handleExecuteAction = async (messageId: string, action: any, idx: number) => {
@@ -77,12 +107,28 @@ export const DirectorView: React.FC<{
     setExecutingKey(key);
     setFeedback(null);
     try {
-      const res = await api.post<any>('/api/director/execute', {
+      let res = await api.post<any>('/api/director/execute', {
         messageId,
         actionType: action.actionType,
         pageId: action.pageId,
         briefOrGoal: action.params?.briefOrGoal,
       });
+      if (res.requiresConfirmation) {
+        const ok = window.confirm(
+          `The Director wants to run "${action.actionType}"${action.label ? ` — ${action.label}` : ''}.\n\nThis is a sensitive operation. Proceed?`
+        );
+        if (!ok) {
+          setFeedback('Action cancelled — no changes made.');
+          return;
+        }
+        res = await api.post<any>('/api/director/execute', {
+          messageId,
+          actionType: action.actionType,
+          pageId: action.pageId,
+          briefOrGoal: action.params?.briefOrGoal,
+          confirmed: true,
+        });
+      }
       setFeedback(res.outcomeSummary);
       if (activeThreadId) await loadThreadMessages(activeThreadId);
     } catch (err: any) {
@@ -156,9 +202,21 @@ export const DirectorView: React.FC<{
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] border border-transparent'
                 }`}
               >
-                <div className="font-medium line-clamp-1">{t.title}</div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                  {t.message_count} messages · {String(t.updated_at).slice(0, 10)}
+                <div className="flex items-center gap-1">
+                  <div className="min-w-0">
+                    <div className="font-medium line-clamp-1">{t.title}</div>
+                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                      {t.message_count} messages · {String(t.updated_at).slice(0, 10)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Delete session"
+                    onClick={(e) => { e.stopPropagation(); void handleDeleteThread(t.id); }}
+                    className="ml-auto p-1 rounded text-[var(--text-muted)] hover:text-[var(--status-error-text)] cursor-pointer shrink-0"
+                  >
+                    ×
+                  </button>
                 </div>
               </button>
             ))
@@ -208,7 +266,9 @@ export const DirectorView: React.FC<{
                     {m.role === 'user' ? 'Operator Directive' : 'AI Marketing Director'} · {String(m.created_at).slice(11, 16)}
                   </div>
 
-                  <div className="text-sm text-[var(--text-primary)] whitespace-pre-line leading-relaxed">{m.message_text}</div>
+                  <div className="text-sm text-[var(--text-primary)] whitespace-pre-line leading-relaxed">
+                    {renderDirectorText(String(m.message_text))}
+                  </div>
 
                   {m.role === 'assistant' && Array.isArray(m.evidence) && m.evidence.length > 0 && (
                     <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1">
@@ -253,6 +313,21 @@ export const DirectorView: React.FC<{
                     </div>
                   )}
 
+                  {m.role === 'assistant' && m.id === messages[messages.length - 1]?.id && !asking && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {FOLLOW_UPS.map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          onClick={() => void handleAsk(q)}
+                          className="text-[11px] px-2.5 py-1 rounded-full border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:border-[var(--border-selected)] transition-colors cursor-pointer"
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   {m.role === 'assistant' && Array.isArray(m.executedActions) && m.executedActions.length > 0 && (
                     <div className="text-xs text-[var(--status-success-text)] space-y-1 pt-1">
                       {m.executedActions.map((ex: any, i: number) => (
@@ -275,22 +350,33 @@ export const DirectorView: React.FC<{
             }}
             className="p-4 border-t border-[var(--border-default)] flex gap-3 items-center"
           >
+            <span className="text-[10px] text-[var(--text-muted)] shrink-0 hidden sm:inline">
+              Scope: {scopePageId ? (pages.find((p) => p.id === scopePageId)?.page_name || 'Page') : 'All Pages'}
+            </span>
             <input
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder="Ask e.g. 'Compare my Pages this week' or 'Create a campaign for our best offer'..."
               className="app-input flex-1 px-4 py-2.5 rounded-xl text-sm"
             />
-            <button
-              type="submit"
-              disabled={asking || !input.trim()}
-              className={`btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs cursor-pointer ${
-                asking ? 'ai-active-glow' : ''
-              }`}
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>{asking ? 'Analyzing...' : 'Ask Director'}</span>
-            </button>
+            {asking ? (
+              <button
+                type="button"
+                onClick={() => { askCancelled.current = true; setAsking(false); setFeedback('Request cancelled.'); }}
+                className="btn-secondary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs cursor-pointer"
+              >
+                <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                className="btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Ask Director</span>
+              </button>
+            )}
           </form>
         </div>
       </div>

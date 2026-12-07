@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useAutoRefresh } from '../useAutoRefresh.ts';
 import {
   MessageSquare,
   Send,
@@ -60,6 +61,8 @@ export const CommunityInboxView: React.FC<{
   useEffect(() => {
     void load();
   }, [selectedPageId, statusFilter]);
+
+  useAutoRefresh(load, 60_000);
 
   const handleSimulate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -421,7 +424,13 @@ export const CommunityInboxView: React.FC<{
                       <div key={m.id} className="surface-inset p-4 rounded-xl space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
                           <span>
-                            <strong className="text-[var(--text-primary)]">{m.author_name}</strong> · {m.intent || 'comment'} ·{' '}
+                            <strong className="text-[var(--text-primary)]">{m.author_name}</strong>
+                            {m.channel === 'DM' && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-[var(--accent-cyan)]/15 text-[var(--accent-cyan)] border border-[var(--accent-cyan)]/30">
+                                DM
+                              </span>
+                            )}{' '}
+                            · {m.intent || 'comment'} ·{' '}
                             {m.sentiment} · {m.language}
                             {m.is_buying_intent ? ' · Buying Intent' : ''}
                           </span>

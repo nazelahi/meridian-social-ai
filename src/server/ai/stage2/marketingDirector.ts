@@ -5,8 +5,10 @@ import { aiOrchestrator } from '../orchestrator.ts';
 import { generateId, wrapUntrustedData } from '../../security/crypto.ts';
 import { parseJsonSafe } from '../../middleware/security.ts';
 import { WorkspaceRole } from '../../../shared/types.ts';
-import { createAICampaignPlan, generateStrategicContentCalendar } from './campaignsCompetitorsExperiments.ts';
+import { createAICampaignPlan, generateStrategicContentCalendar, generateCompetitorIntelligenceReport } from './campaignsCompetitorsExperiments.ts';
 import { scanProactiveAlerts } from './proactiveAndOpportunities.ts';
+import { generateDailyBriefing } from '../dailyBriefing.ts';
+import { buildAudienceSnapshot } from '../calendarAndAudience.ts';
 
 export type DirectorActionType =
   | 'CREATE_DRAFTS'
@@ -14,7 +16,11 @@ export type DirectorActionType =
   | 'RUN_RESEARCH'
   | 'CREATE_CAMPAIGN'
   | 'SCAN_ALERTS'
-  | 'GENERATE_STRATEGY';
+  | 'GENERATE_STRATEGY'
+  | 'PAUSE_AUTOPILOT'
+  | 'RUN_BRIEFING'
+  | 'RUN_AUDIENCE_ANALYSIS'
+  | 'RUN_COMPETITOR_ANALYSIS';
 
 export interface DirectorRecommendedAction {
   actionType: DirectorActionType;
@@ -213,8 +219,10 @@ STRICT RULES:
 1. Ground EVERY claim, comparison, and Page diagnosis strictly in the real Workspace Data Snapshot below. Never invent metrics, followers, or leads.
 2. Separate observed evidence from estimates. Include a clear uncertaintyNote if data is sparse or historical comparisons lack full periods.
 3. Only recommend executable actions from this exact set:
-   CREATE_DRAFTS, GENERATE_CALENDAR, RUN_RESEARCH, CREATE_CAMPAIGN, SCAN_ALERTS, GENERATE_STRATEGY.
+   CREATE_DRAFTS, GENERATE_CALENDAR, RUN_RESEARCH, CREATE_CAMPAIGN, SCAN_ALERTS, GENERATE_STRATEGY,
+   PAUSE_AUTOPILOT, RUN_BRIEFING, RUN_AUDIENCE_ANALYSIS, RUN_COMPETITOR_ANALYSIS.
    Always reference an actual pageId from the snapshot when recommending Page-scoped actions.
+   PAUSE_AUTOPILOT only pauses — it never resumes automation; tell the user to re-enable in Automation Center.
 4. Never promise autonomous ad-spend changes or unapproved publishing.`,
     prompt: `Conversation History:
 ${history.map((h) => `${h.role.toUpperCase()}: ${h.message_text}`).join('\n')}
@@ -255,6 +263,10 @@ ${wrapUntrustedData('director_query', params.userMessage)}`,
     'CREATE_CAMPAIGN',
     'SCAN_ALERTS',
     'GENERATE_STRATEGY',
+    'PAUSE_AUTOPILOT',
+    'RUN_BRIEFING',
+    'RUN_AUDIENCE_ANALYSIS',
+    'RUN_COMPETITOR_ANALYSIS',
   ]);
   const validPageIds = new Set(snapshot.pages.map((p) => String(p.id)));
 
@@ -301,6 +313,8 @@ ${wrapUntrustedData('director_query', params.userMessage)}`,
   };
 }
 
+const SENSITIVE_ACTIONS = new Set<DirectorActionType>(['PAUSE_AUTOPILOT']);
+
 export async function executeDirectorAction(params: {
   workspaceId: string;
   userId: string;
@@ -309,9 +323,20 @@ export async function executeDirectorAction(params: {
   actionType: DirectorActionType;
   pageId?: string | null;
   briefOrGoal?: string;
+  confirmed?: boolean;
 }) {
   if (ROLE_ORDER[params.userRole] < ROLE_ORDER.editor) {
     throw new Error('Insufficient role: editor or higher required to execute workflows');
+  }
+
+  // Sensitive operations require explicit user confirmation — never execute on recommendation alone.
+  if (SENSITIVE_ACTIONS.has(params.actionType) && !params.confirmed) {
+    return {
+      executed: false,
+      requiresConfirmation: true,
+      actionType: params.actionType,
+      outcomeSummary: `"${params.actionType}" is a sensitive operation — confirm to proceed.`,
+    };
   }
 
   const db = getDb();
@@ -383,6 +408,32 @@ export async function executeDirectorAction(params: {
       const rep = await aiOrchestrator.generateWeeklyStrategy(params.workspaceId, targetPageId!, params.userId);
       outcomeSummary = `Generated Strategy Report v${rep.version} (${rep.id}) in PROPOSED state.`;
       backendResult = { reportId: rep.id, version: rep.version };
+      break;
+    }
+    case 'PAUSE_AUTOPILOT': {
+      db.prepare(
+        `UPDATE facebook_pages SET emergency_paused = 1, updated_at = datetime('now') WHERE id = ? AND workspace_id = ?`
+      ).run(targetPageId!, params.workspaceId);
+      outcomeSummary = `Emergency-paused autopilot for the Page. Re-enable it in Automation Center when ready.`;
+      backendResult = { pageId: targetPageId, emergencyPaused: true };
+      break;
+    }
+    case 'RUN_BRIEFING': {
+      const b = await generateDailyBriefing(params.workspaceId, targetPageId);
+      outcomeSummary = `Generated daily briefing for ${b.date}.`;
+      backendResult = b;
+      break;
+    }
+    case 'RUN_AUDIENCE_ANALYSIS': {
+      const snapId = buildAudienceSnapshot(params.workspaceId, targetPageId!);
+      outcomeSummary = `Built audience snapshot ${snapId} from last 30 days of real interaction data.`;
+      backendResult = { snapshotId: snapId };
+      break;
+    }
+    case 'RUN_COMPETITOR_ANALYSIS': {
+      await generateCompetitorIntelligenceReport(params.workspaceId, targetPageId!, params.userId);
+      outcomeSummary = `Refreshed competitor intelligence report for the Page.`;
+      backendResult = { pageId: targetPageId };
       break;
     }
     default:
