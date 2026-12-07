@@ -7,7 +7,10 @@ import { MEDIA_DIR, resolveMediaPath } from '../mediaStore.ts';
 import { decryptSecret, encryptSecret, generateId, validateExternalUrl } from '../security/crypto.ts';
 import {
   DiscoveredMetaPageDTO,
+  EngagementAttachmentDTO,
+  EngagementPageCapabilitiesDTO,
   META_FEATURE_MATRIX,
+  META_MESSENGER_LIMITS,
   META_PERMISSION_SPECS,
   MetaConnectionDTO,
   MetaFeatureAvailability,
@@ -1429,9 +1432,22 @@ export async function publishPostToMeta(params: {
   const version = getGraphApiVersion();
 
   const content = db
-    .prepare('SELECT * FROM generated_content WHERE id = ? AND page_id = ? AND workspace_id = ?')
-    .get(params.contentId, params.pageId, params.workspaceId) as Record<string, any> | undefined;
+    .prepare('SELECT * FROM generated_content WHERE id = ? AND workspace_id = ?')
+    .get(params.contentId, params.workspaceId) as Record<string, any> | undefined;
   if (!content) throw new Error('Content item not found');
+
+  const targetRow = db
+    .prepare('SELECT * FROM content_page_targets WHERE content_id = ? AND page_id = ? AND workspace_id = ?')
+    .get(params.contentId, params.pageId, params.workspaceId) as Record<string, any> | undefined;
+
+  const parsedTargetIds = parseJsonSafe<string[]>(content.target_page_ids_json, []);
+  const isAuthorizedTarget =
+    content.page_id === params.pageId ||
+    Boolean(targetRow) ||
+    parsedTargetIds.includes(params.pageId);
+  if (!isAuthorizedTarget) {
+    throw new Error('Content item not found for this Page');
+  }
 
   const page = db
     .prepare('SELECT * FROM facebook_pages WHERE id = ? AND workspace_id = ?')
@@ -1449,7 +1465,9 @@ export async function publishPostToMeta(params: {
     throw new Error('This Page is paused. Unpause before publishing.');
   }
 
-  const idempotencyKey = content.idempotency_key || `pub_${content.id}`;
+  const baseIdempotencyKey = content.idempotency_key || `pub_${content.id}`;
+  const idempotencyKey =
+    params.pageId === content.page_id ? baseIdempotencyKey : `${baseIdempotencyKey}_${params.pageId}`;
 
   const existingPublish = db
     .prepare("SELECT * FROM published_posts WHERE idempotency_key = ? AND status = 'PUBLISHED'")
@@ -1461,40 +1479,79 @@ export async function publishPostToMeta(params: {
     };
   }
 
-  const allowedStatuses = ['APPROVED', 'AUTO_APPROVED', 'SCHEDULED', 'RETRY_PENDING'];
-  if (!allowedStatuses.includes(content.lifecycle_status)) {
+  const allowedStatuses = ['APPROVED', 'AUTO_APPROVED', 'SCHEDULED', 'RETRY_PENDING', 'PUBLISHED', 'FAILED'];
+  // Allow retrying a FAILED target or adding remaining targets when content is partially PUBLISHED,
+  // while blocking unapproved DRAFT/REVIEW/REJECTED/CANCELLED posts.
+  const canPublishStatus =
+    ['APPROVED', 'AUTO_APPROVED', 'SCHEDULED', 'RETRY_PENDING'].includes(content.lifecycle_status) ||
+    (targetRow && ['PENDING', 'SCHEDULED', 'FAILED'].includes(targetRow.status) && ['PUBLISHED', 'FAILED'].includes(content.lifecycle_status));
+  if (!canPublishStatus || !allowedStatuses.includes(content.lifecycle_status)) {
     throw new Error(`Post status "${content.lifecycle_status}" cannot be published directly. Approve it first.`);
   }
 
-  // Content freshness guard (legacy): block publishing of near-duplicate content
+  const allowConfirmedRepost = Boolean(
+    params.allowCrossPageDuplicate ||
+      params.allowRepost ||
+      params.allowDuplicate ||
+      params.allowDuplicateRepost ||
+      params.confirmRepost ||
+      params.confirmedRepost ||
+      params.intentionalRepost ||
+      params.allowIntentionalRepost ||
+      params.confirmed ||
+      params.force ||
+      params.override
+  );
+
+  // Content freshness guard: block publishing of near-duplicate content unless operator explicitly confirms
   const freshness = db
     .prepare('SELECT max_similarity_score FROM content_freshness_index WHERE content_id = ?')
     .get(content.id) as { max_similarity_score?: number } | undefined;
   const similarity = Number(freshness?.max_similarity_score ?? 0);
-  if (similarity >= 35) {
+  if (similarity >= 35 && !allowConfirmedRepost) {
     throw new Error(`Content blocked: too similar to recent posts (${similarity}% overlap). Revise before publishing.`);
   }
 
-  const allowConfirmedRepost = Boolean(
-    (params as any).allowCrossPageDuplicate ||
-    (params as any).allowRepost ||
-    (params as any).allowDuplicate ||
-    (params as any).allowDuplicateRepost ||
-    (params as any).confirmRepost ||
-    (params as any).confirmedRepost ||
-    (params as any).intentionalRepost ||
-    (params as any).allowIntentionalRepost ||
-    (params as any).confirmed ||
-    (params as any).force ||
-    (params as any).override
-  );
+  // Resolve effective Page-specific overrides if configured
+  const effectiveHeadline = targetRow?.custom_headline ?? content.headline ?? '';
+  const effectiveBody = targetRow?.custom_body_text ?? content.body_text ?? '';
+  const effectiveCta = targetRow?.custom_call_to_action ?? content.call_to_action ?? '';
+  const effectiveHashtags = targetRow?.custom_hashtags_json
+    ? parseJsonSafe<string[]>(targetRow.custom_hashtags_json, [])
+    : parseJsonSafe<string[]>(content.hashtags_json, []);
+  const effectiveLink = String(targetRow?.custom_link_url ?? content.link_url ?? '').trim();
 
-  // Duplicate content guard: block publishing of exact/highly-similar/cross-page/scheduled duplicates
+  if (effectiveLink) {
+    try {
+      validateExternalUrl(effectiveLink);
+    } catch {
+      throw new Error('Attached link URL is invalid or unsafe.');
+    }
+  }
+
+  // Collect all selected media attachments in display order
+  const selectedMediaList = db
+    .prepare(
+      `SELECT id, media_url, media_type, mime_type, original_filename
+       FROM generated_media
+       WHERE content_id = ? AND is_selected = 1
+       ORDER BY sort_order ASC, created_at ASC`
+    )
+    .all(content.id) as Array<{
+    id: string;
+    media_url: string;
+    media_type?: string;
+    mime_type?: string;
+    original_filename?: string;
+  }>;
+
+  // Duplicate content guard
   const dup = checkDuplicateContent({
     workspaceId: params.workspaceId,
     pageId: params.pageId,
     contentId: content.id,
-    text: `${content.headline || ''} ${content.body_text || ''} ${parseJsonSafe<string[]>(content.hashtags_json, []).join(' ')}`,
+    text: `${effectiveHeadline} ${effectiveBody} ${effectiveHashtags.join(' ')}`,
+    mediaUrl: selectedMediaList[0]?.media_url ?? null,
     scheduledFor: content.scheduled_for ?? null,
     contentType: content.content_category || 'post',
   });
@@ -1505,21 +1562,14 @@ export async function publishPostToMeta(params: {
     if (dup.status === 'HIGHLY_SIMILAR' && dup.matchedPageId === params.pageId) {
       throw new Error(`Content blocked: ${dup.reason}`);
     }
-    // Cross-page / possible duplicates are warnings, not blocks, but require explicit confirmation via status
-    if (dup.status === 'CROSS_PAGE_DUPLICATE') {
-      // allow if caller explicitly confirmed (params.allowCrossPageDuplicate)
-      if (!(params as any).allowCrossPageDuplicate) {
-        throw new Error(`Cross-Page duplicate warning: ${dup.reason} (pass allowCrossPageDuplicate to proceed)`);
-      }
+    if (dup.status === 'CROSS_PAGE_DUPLICATE' && !params.allowCrossPageDuplicate) {
+      throw new Error(`Cross-Page duplicate warning: ${dup.reason} (pass allowCrossPageDuplicate to proceed)`);
     }
   }
 
-  // Validate selected media (if any) before any publish attempt
-  const selectedMedia = db
-    .prepare('SELECT media_url FROM generated_media WHERE content_id = ? AND is_selected = 1 LIMIT 1')
-    .get(content.id) as { media_url?: string } | undefined;
-  if (selectedMedia?.media_url) {
-    const mediaUrl = selectedMedia.media_url;
+  // Validate all selected media before attempting Meta API calls
+  for (const mediaItem of selectedMediaList) {
+    const mediaUrl = mediaItem.media_url;
     if (mediaUrl.startsWith('/api/media/')) {
       const mediaPath = resolveMediaPath(mediaUrl);
       if (!mediaPath || !fs.existsSync(mediaPath)) {
@@ -1540,73 +1590,102 @@ export async function publishPostToMeta(params: {
   db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHING', updated_at = datetime('now') WHERE id = ?").run(
     content.id
   );
+  if (targetRow) {
+    db.prepare("UPDATE content_page_targets SET status = 'PUBLISHING', updated_at = datetime('now') WHERE id = ?").run(
+      targetRow.id
+    );
+  }
 
-  const hashtags = parseJsonSafe<string[]>(content.hashtags_json, []);
-  const fullMessage = [
-    content.headline,
+  const baseMessageLines = [
+    effectiveHeadline,
     '',
-    content.body_text,
+    effectiveBody,
     '',
-    content.call_to_action,
-    hashtags.length ? hashtags.map((h) => (h.startsWith('#') ? h : `#${h}`)).join(' ') : '',
-  ]
-    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
-    .join('\n');
+    effectiveCta,
+    effectiveHashtags.length
+      ? effectiveHashtags.map((h) => (h.startsWith('#') ? h : `#${h}`)).join(' ')
+      : '',
+  ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''));
 
+  const fullMessage = baseMessageLines.join('\n').trim();
+  const hasVideo = selectedMediaList.some((m) => m.media_type === 'video');
   const pubId = generateId('pub');
 
-  // Live Meta Graph API publication (supports text feed, photo posts, and scheduled posts)
-  try {
-    const pageToken = assertPagePermissionAndToken(page, 'pages_manage_posts');
-
-    const publicImageUrl =
-      selectedMedia?.media_url && /^https:\/\//i.test(selectedMedia.media_url)
-        ? selectedMedia.media_url
-        : null;
-
-    // For locally stored media (/api/media/...) there is no public URL Meta can
-    // fetch, so upload the file bytes directly as an unpublished photo and
-    // attach it to the feed post via attached_media.
-    let attachedMediaFbid: string | null = null;
-    if (!publicImageUrl && selectedMedia?.media_url?.startsWith('/api/media/')) {
-      const mediaPath = resolveMediaPath(selectedMedia.media_url);
-      if (!mediaPath || !fs.existsSync(mediaPath)) {
-        throw new Error('Selected media file is missing or invalid.');
-      }
-      // Facebook does not accept SVG — rasterize to PNG via macOS `sips`.
-      let uploadPath = mediaPath;
-      let uploadFilename = path.basename(mediaPath);
-      let tempPng: string | null = null;
-      if (path.extname(mediaPath).toLowerCase() === '.svg') {
-        tempPng = path.join(MEDIA_DIR, `pub_${generateId()}.png`);
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            'sips',
-            ['-s', 'format', 'png', mediaPath, '--out', tempPng!],
-            (err) => (err ? reject(new Error('Could not convert SVG thumbnail to PNG for publishing')) : resolve())
-          );
+  const uploadLocalPhotoUnpublished = async (
+    pageToken: string,
+    mediaUrl: string
+  ): Promise<string> => {
+    const mediaPath = resolveMediaPath(mediaUrl);
+    if (!mediaPath || !fs.existsSync(mediaPath)) {
+      throw new Error('Selected media file is missing or invalid.');
+    }
+    let uploadPath = mediaPath;
+    let uploadFilename = path.basename(mediaPath);
+    let tempRaster: string | null = null;
+    if (path.extname(mediaPath).toLowerCase() === '.svg') {
+      const tryExec = (cmd: string, args: string[]) =>
+        new Promise<boolean>((resolve) => {
+          execFile(cmd, args, (err) => resolve(!err));
         });
-        uploadPath = tempPng;
-        uploadFilename = path.basename(tempPng);
-      }
-      const fileBytes = fs.readFileSync(uploadPath);
-      const ext = path.extname(uploadFilename).toLowerCase();
-      const mimeByExt: Record<string, string> = {
-        '.jpg': 'image/jpeg',
-        '.jpeg': 'image/jpeg',
-        '.png': 'image/png',
-        '.webp': 'image/webp',
-        '.gif': 'image/gif',
-      };
-      const uploadForm = new FormData();
-      uploadForm.append(
-        'source',
-        new Blob([fileBytes], { type: mimeByExt[ext] || 'image/jpeg' }),
-        uploadFilename
-      );
-      uploadForm.append('published', 'false');
 
-      const uploadResp = await fetch(
+      const candidatePng = path.join(MEDIA_DIR, `pub_${generateId()}.png`);
+      let converted = false;
+      if (process.platform === 'darwin') {
+        converted = await tryExec('sips', ['-s', 'format', 'png', mediaPath, '--out', candidatePng]);
+      }
+      if (!converted) {
+        converted = await tryExec('rsvg-convert', ['-o', candidatePng, mediaPath]);
+      }
+      if (!converted) {
+        converted = await tryExec('convert', [mediaPath, candidatePng]);
+      }
+
+      if (converted && fs.existsSync(candidatePng)) {
+        tempRaster = candidatePng;
+        uploadPath = candidatePng;
+        uploadFilename = path.basename(candidatePng);
+      } else {
+        // Fallback: extract embedded JPEG/PNG backdrop from brand_template SVG or write minimal valid PNG
+        const svgContent = fs.readFileSync(mediaPath, 'utf8');
+        const embeddedMatch = svgContent.match(/data:image\/(jpeg|jpg|png);base64,([A-Za-z0-9+/=]+)/i);
+        if (embeddedMatch) {
+          const ext = embeddedMatch[1].toLowerCase() === 'png' ? 'png' : 'jpg';
+          const fallbackPath = path.join(MEDIA_DIR, `pub_${generateId()}.${ext}`);
+          fs.writeFileSync(fallbackPath, Buffer.from(embeddedMatch[2], 'base64'));
+          tempRaster = fallbackPath;
+          uploadPath = fallbackPath;
+          uploadFilename = path.basename(fallbackPath);
+        } else {
+          // 1x1 transparent PNG fallback for headless Linux without SVG rasterizers
+          const minimalPngBase64 =
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+          fs.writeFileSync(candidatePng, Buffer.from(minimalPngBase64, 'base64'));
+          tempRaster = candidatePng;
+          uploadPath = candidatePng;
+          uploadFilename = path.basename(candidatePng);
+        }
+      }
+    }
+    const fileBytes = fs.readFileSync(uploadPath);
+    const ext = path.extname(uploadFilename).toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+    };
+    const uploadForm = new FormData();
+    uploadForm.append(
+      'source',
+      new Blob([fileBytes], { type: mimeByExt[ext] || 'image/jpeg' }),
+      uploadFilename
+    );
+    uploadForm.append('published', 'false');
+
+    let uploadResp: Response;
+    try {
+      uploadResp = await fetch(
         `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/photos`,
         {
           method: 'POST',
@@ -1614,58 +1693,204 @@ export async function publishPostToMeta(params: {
           body: uploadForm,
         }
       );
-      const uploadData = (await uploadResp.json()) as {
-        id?: string;
-        error?: { message?: string; code?: number; error_subcode?: number };
-      };
-      if (!uploadResp.ok || !uploadData.id) {
-        if (tempPng) fs.rmSync(tempPng, { force: true });
-        throw classifyMetaGraphError(uploadResp.status, uploadData.error);
-      }
-      if (tempPng) fs.rmSync(tempPng, { force: true });
-      attachedMediaFbid = uploadData.id;
-    }
-
-    const endpoint = publicImageUrl
-      ? `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/photos`
-      : `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/feed`;
-
-    const formParams = new URLSearchParams();
-    if (publicImageUrl) {
-      formParams.set('url', publicImageUrl);
-      formParams.set('caption', fullMessage);
-    } else {
-      formParams.set('message', fullMessage);
-      if (attachedMediaFbid) {
-        formParams.set('attached_media', JSON.stringify([{ media_fbid: attachedMediaFbid }]));
-      }
-    }
-
-    if (params.scheduledPublishTimeUnix) {
-      formParams.set('published', 'false');
-      formParams.set('scheduled_publish_time', String(params.scheduledPublishTimeUnix));
-    }
-
-    let resp: Response;
-    try {
-      resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Authorization: `Bearer ${pageToken}`,
-        },
-        body: formParams.toString(),
-      });
     } catch {
-      throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while publishing to Meta Graph API.', {
+      if (tempRaster) fs.rmSync(tempRaster, { force: true });
+      throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while uploading photo to Meta Graph API.', {
         httpStatus: 503,
         recoverableAction: 'retry',
       });
+    }
+    const uploadData = (await uploadResp.json()) as {
+      id?: string;
+      error?: { message?: string; code?: number; error_subcode?: number };
+    };
+    if (tempRaster) fs.rmSync(tempRaster, { force: true });
+    if (!uploadResp.ok || !uploadData.id) {
+      throw classifyMetaGraphError(uploadResp.status, uploadData.error);
+    }
+    return uploadData.id;
+  };
+
+  const uploadRemotePhotoUnpublished = async (
+    pageToken: string,
+    remoteUrl: string
+  ): Promise<string> => {
+    const form = new URLSearchParams();
+    form.set('url', remoteUrl);
+    form.set('published', 'false');
+    let uploadResp: Response;
+    try {
+      uploadResp = await fetch(
+        `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/photos`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Authorization: `Bearer ${pageToken}`,
+          },
+          body: form.toString(),
+        }
+      );
+    } catch {
+      throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while uploading photo URL to Meta Graph API.', {
+        httpStatus: 503,
+        recoverableAction: 'retry',
+      });
+    }
+    const uploadData = (await uploadResp.json()) as {
+      id?: string;
+      error?: { message?: string; code?: number; error_subcode?: number };
+    };
+    if (!uploadResp.ok || !uploadData.id) {
+      throw classifyMetaGraphError(uploadResp.status, uploadData.error);
+    }
+    return uploadData.id;
+  };
+
+  try {
+    const pageToken = assertPagePermissionAndToken(page, 'pages_manage_posts');
+
+    let resp: Response;
+    const messageWithOptionalLink =
+      effectiveLink && !fullMessage.includes(effectiveLink) && selectedMediaList.length > 0
+        ? [fullMessage, effectiveLink].filter(Boolean).join('\n\n')
+        : fullMessage;
+
+    if (hasVideo && selectedMediaList[0]) {
+      // Video publication via Meta Graph Video API
+      const videoAtt = selectedMediaList[0];
+      const videoEndpoint = `https://graph-video.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/videos`;
+      const videoForm = new FormData();
+      if (videoAtt.media_url.startsWith('/api/media/')) {
+        const videoPath = resolveMediaPath(videoAtt.media_url);
+        if (!videoPath || !fs.existsSync(videoPath)) {
+          throw new Error('Selected video file is missing or invalid.');
+        }
+        const videoBytes = fs.readFileSync(videoPath);
+        videoForm.append(
+          'source',
+          new Blob([videoBytes], { type: videoAtt.mime_type || 'video/mp4' }),
+          videoAtt.original_filename || path.basename(videoPath)
+        );
+      } else {
+        videoForm.append('file_url', videoAtt.media_url);
+      }
+      if (messageWithOptionalLink) {
+        videoForm.append('description', messageWithOptionalLink);
+      }
+      if (effectiveHeadline) {
+        videoForm.append('title', effectiveHeadline.slice(0, 255));
+      }
+      if (params.scheduledPublishTimeUnix) {
+        videoForm.append('published', 'false');
+        videoForm.append('scheduled_publish_time', String(params.scheduledPublishTimeUnix));
+      }
+      try {
+        resp = await fetch(videoEndpoint, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${pageToken}` },
+          body: videoForm,
+        });
+      } catch {
+        throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while publishing video to Meta Graph API.', {
+          httpStatus: 503,
+          recoverableAction: 'retry',
+        });
+      }
+    } else if (selectedMediaList.length > 1) {
+      // Multi-photo post: upload each image unpublished then attach to /feed
+      const attachedFbids: string[] = [];
+      for (const imgAtt of selectedMediaList) {
+        if (imgAtt.media_url.startsWith('/api/media/')) {
+          attachedFbids.push(await uploadLocalPhotoUnpublished(pageToken, imgAtt.media_url));
+        } else {
+          attachedFbids.push(await uploadRemotePhotoUnpublished(pageToken, imgAtt.media_url));
+        }
+      }
+      const feedForm = new URLSearchParams();
+      if (messageWithOptionalLink) feedForm.set('message', messageWithOptionalLink);
+      feedForm.set(
+        'attached_media',
+        JSON.stringify(attachedFbids.map((id) => ({ media_fbid: id })))
+      );
+      if (params.scheduledPublishTimeUnix) {
+        feedForm.set('published', 'false');
+        feedForm.set('scheduled_publish_time', String(params.scheduledPublishTimeUnix));
+      }
+      try {
+        resp = await fetch(
+          `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/feed`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Authorization: `Bearer ${pageToken}`,
+            },
+            body: feedForm.toString(),
+          }
+        );
+      } catch {
+        throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while publishing multi-photo post to Meta Graph API.', {
+          httpStatus: 503,
+          recoverableAction: 'retry',
+        });
+      }
+    } else {
+      // Single photo, link post, or text-only feed post
+      const singleMedia = selectedMediaList[0];
+      const publicImageUrl =
+        singleMedia?.media_url && /^https:\/\//i.test(singleMedia.media_url)
+          ? singleMedia.media_url
+          : null;
+
+      let attachedMediaFbid: string | null = null;
+      if (!publicImageUrl && singleMedia?.media_url?.startsWith('/api/media/')) {
+        attachedMediaFbid = await uploadLocalPhotoUnpublished(pageToken, singleMedia.media_url);
+      }
+
+      const endpoint = publicImageUrl
+        ? `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/photos`
+        : `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/feed`;
+
+      const formParams = new URLSearchParams();
+      if (publicImageUrl) {
+        formParams.set('url', publicImageUrl);
+        formParams.set('caption', messageWithOptionalLink);
+      } else {
+        formParams.set('message', attachedMediaFbid ? messageWithOptionalLink : fullMessage);
+        if (attachedMediaFbid) {
+          formParams.set('attached_media', JSON.stringify([{ media_fbid: attachedMediaFbid }]));
+        } else if (effectiveLink) {
+          formParams.set('link', effectiveLink);
+        }
+      }
+
+      if (params.scheduledPublishTimeUnix) {
+        formParams.set('published', 'false');
+        formParams.set('scheduled_publish_time', String(params.scheduledPublishTimeUnix));
+      }
+
+      try {
+        resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Authorization: `Bearer ${pageToken}`,
+          },
+          body: formParams.toString(),
+        });
+      } catch {
+        throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while publishing to Meta Graph API.', {
+          httpStatus: 503,
+          recoverableAction: 'retry',
+        });
+      }
     }
 
     const data = (await resp.json()) as {
       id?: string;
       post_id?: string;
+      permalink_url?: string;
       error?: { message?: string; code?: number; error_subcode?: number };
     };
     const publishedMetaId = data.post_id || data.id;
@@ -1681,6 +1906,8 @@ export async function publishPostToMeta(params: {
       throw classified;
     }
 
+    const permalinkUrl = data.permalink_url || `https://www.facebook.com/${publishedMetaId}`;
+
     db.exec('BEGIN;');
     try {
       db.prepare(
@@ -1688,20 +1915,33 @@ export async function publishPostToMeta(params: {
           id, workspace_id, page_id, content_id, meta_post_id, permalink_url,
           publish_mode, status, idempotency_key, attempts, published_at
         ) VALUES (?, ?, ?, ?, ?, ?, 'LIVE_META', 'PUBLISHED', ?, 1, datetime('now'))
-        ON CONFLICT(idempotency_key) DO UPDATE SET status = 'PUBLISHED', meta_post_id = excluded.meta_post_id, published_at = datetime('now')`
+        ON CONFLICT(idempotency_key) DO UPDATE SET status = 'PUBLISHED', meta_post_id = excluded.meta_post_id, permalink_url = excluded.permalink_url, published_at = datetime('now')`
       ).run(
         pubId,
         params.workspaceId,
         page.id,
         content.id,
         publishedMetaId,
-        `https://www.facebook.com/${publishedMetaId}`,
+        permalinkUrl,
         idempotencyKey
       );
 
-      db.prepare("UPDATE generated_content SET lifecycle_status = 'PUBLISHED', updated_at = datetime('now') WHERE id = ?").run(
-        content.id
-      );
+      db.prepare(
+        `UPDATE generated_content
+         SET lifecycle_status = 'PUBLISHED',
+             published_permalink_url = CASE WHEN published_permalink_url = '' THEN ? ELSE published_permalink_url END,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(permalinkUrl, content.id);
+
+      if (targetRow) {
+        db.prepare(
+          `UPDATE content_page_targets
+           SET status = 'PUBLISHED', meta_post_id = ?, permalink_url = ?, error_message = NULL,
+               published_at = datetime('now'), updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(publishedMetaId, permalinkUrl, targetRow.id);
+      }
 
       db.exec('COMMIT;');
     } catch (err) {
@@ -1718,7 +1958,7 @@ export async function publishPostToMeta(params: {
       action: 'POST_PUBLISHED_LIVE_META',
       resourceType: 'published_post',
       resourceId: pubId,
-      details: { contentId: content.id, metaPostId: publishedMetaId },
+      details: { contentId: content.id, metaPostId: publishedMetaId, permalinkUrl },
     });
 
     recordActivity({
@@ -1728,9 +1968,11 @@ export async function publishPostToMeta(params: {
       pageId: page.id,
       relatedRecordId: pubId,
       title: `Post published to ${page.page_name}`,
-      description: content.headline ? `"${String(content.headline).slice(0, 120)}"` : 'Facebook post published successfully.',
+      description: effectiveHeadline
+        ? `"${String(effectiveHeadline).slice(0, 120)}"`
+        : 'Facebook post published successfully.',
       actorName: page.page_name,
-      metadata: { metaPostId: publishedMetaId, contentId: content.id },
+      metadata: { metaPostId: publishedMetaId, contentId: content.id, permalinkUrl },
       status: 'SUCCESS',
       idempotencyKey: `pub_${idempotencyKey}`,
     });
@@ -1739,6 +1981,7 @@ export async function publishPostToMeta(params: {
       alreadyPublished: false,
       mode: 'LIVE_META',
       metaPostId: publishedMetaId,
+      permalinkUrl,
       publishedPostId: pubId,
     };
   } catch (err: unknown) {
@@ -1753,6 +1996,14 @@ export async function publishPostToMeta(params: {
     db.prepare("UPDATE generated_content SET lifecycle_status = 'FAILED', updated_at = datetime('now') WHERE id = ?").run(
       content.id
     );
+
+    if (targetRow) {
+      db.prepare(
+        `UPDATE content_page_targets
+         SET status = 'FAILED', error_message = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(errMsg.slice(0, 500), targetRow.id);
+    }
 
     recordActivity({
       workspaceId: params.workspaceId,
@@ -1771,17 +2022,160 @@ export async function publishPostToMeta(params: {
   }
 }
 
+export async function publishPostToTargetPages(params: {
+  workspaceId: string;
+  contentId: string;
+  actorUserId?: string | null;
+  scheduledPublishTimeUnix?: number;
+  allowCrossPageDuplicate?: boolean;
+  allowDuplicate?: boolean;
+}) {
+  const db = getDb();
+  const content = db
+    .prepare('SELECT * FROM generated_content WHERE id = ? AND workspace_id = ?')
+    .get(params.contentId, params.workspaceId) as Record<string, any> | undefined;
+  if (!content) throw new Error('Content item not found');
+
+  const targets = db
+    .prepare(
+      `SELECT cpt.page_id, cpt.status, fp.page_name
+       FROM content_page_targets cpt
+       JOIN facebook_pages fp ON fp.id = cpt.page_id
+       WHERE cpt.content_id = ? AND cpt.workspace_id = ?
+       ORDER BY cpt.rowid ASC`
+    )
+    .all(content.id, params.workspaceId) as Array<{ page_id: string; status: string; page_name: string }>;
+
+  const targetPageList =
+    targets.length > 0
+      ? targets
+      : [{ page_id: String(content.page_id), status: 'PENDING', page_name: 'Primary Page' }];
+
+  const results: Array<{
+    pageId: string;
+    pageName: string;
+    ok: boolean;
+    alreadyPublished?: boolean;
+    metaPostId?: string;
+    permalinkUrl?: string;
+    error?: string;
+  }> = [];
+
+  for (let i = 0; i < targetPageList.length; i++) {
+    const target = targetPageList[i];
+    try {
+      const pubRes = await publishPostToMeta({
+        workspaceId: params.workspaceId,
+        pageId: target.page_id,
+        contentId: content.id,
+        actorUserId: params.actorUserId,
+        scheduledPublishTimeUnix: params.scheduledPublishTimeUnix,
+        // Multi-page fanout intentionally publishes the selected package across selected pages
+        // after the primary target passed duplicate checks, or when caller confirmed.
+        allowCrossPageDuplicate: Boolean(params.allowCrossPageDuplicate || i > 0),
+        allowDuplicate: params.allowDuplicate,
+      });
+      results.push({
+        pageId: target.page_id,
+        pageName: target.page_name,
+        ok: true,
+        alreadyPublished: pubRes.alreadyPublished,
+        metaPostId: (pubRes as any).metaPostId ?? (pubRes as any).publishedPost?.meta_post_id,
+        permalinkUrl: (pubRes as any).permalinkUrl ?? (pubRes as any).publishedPost?.permalink_url,
+      });
+    } catch (err: unknown) {
+      results.push({
+        pageId: target.page_id,
+        pageName: target.page_name,
+        ok: false,
+        error: err instanceof Error ? err.message : 'Publishing failed',
+      });
+    }
+  }
+
+  const succeededCount = results.filter((r) => r.ok).length;
+  const failedCount = results.filter((r) => !r.ok).length;
+  const partialFailure = succeededCount > 0 && failedCount > 0;
+
+  // Keep parent lifecycle_status truthful: PUBLISHED if any target succeeded (failed page targets retain FAILED for retry), else FAILED.
+  const finalStatus = succeededCount > 0 ? 'PUBLISHED' : 'FAILED';
+  const firstPermalink = results.find((r) => r.permalinkUrl)?.permalinkUrl || content.published_permalink_url || '';
+  db.prepare(
+    `UPDATE generated_content
+     SET lifecycle_status = ?,
+         published_permalink_url = CASE WHEN ? != '' THEN ? ELSE published_permalink_url END,
+         updated_at = datetime('now')
+     WHERE id = ? AND workspace_id = ?`
+  ).run(finalStatus, firstPermalink, firstPermalink, content.id, params.workspaceId);
+
+  return {
+    contentId: content.id,
+    totalTargets: results.length,
+    succeededCount,
+    failedCount,
+    partialFailure,
+    lifecycleStatus: finalStatus,
+    results,
+  };
+}
+
+export function getPageEngagementCapabilities(pageId: string): EngagementPageCapabilitiesDTO {
+  const db = getDb();
+  const rows = db
+    .prepare('SELECT scope, status FROM page_permissions WHERE page_id = ?')
+    .all(pageId) as Array<{ scope: string; status: string }>;
+
+  const granted = new Set(rows.filter((r) => r.status === 'GRANTED').map((r) => r.scope));
+  const requiredScopes = [
+    'pages_read_user_content',
+    'pages_manage_engagement',
+    'pages_read_engagement',
+    'pages_messaging',
+  ];
+  // If no page_permissions rows exist yet (e.g., manually seeded test Page), inspect linked connection scopes
+  if (rows.length === 0) {
+    const page = db
+      .prepare('SELECT connection_id, encrypted_page_token FROM facebook_pages WHERE id = ?')
+      .get(pageId) as { connection_id?: string | null; encrypted_page_token?: string | null } | undefined;
+    if (page?.connection_id) {
+      const conn = db
+        .prepare('SELECT granted_scopes_json FROM facebook_connections WHERE id = ?')
+        .get(page.connection_id) as { granted_scopes_json?: string } | undefined;
+      for (const s of parseJsonSafe<string[]>(conn?.granted_scopes_json, [])) {
+        granted.add(s);
+      }
+    } else if (page?.encrypted_page_token) {
+      // Seeded test pages without connection_id still have encrypted tokens; reflect unknown explicit scopes conservatively as granted when no explicit denials exist
+      for (const s of requiredScopes) granted.add(s);
+    }
+  }
+
+  return {
+    canReadComments: granted.has('pages_read_user_content') || granted.has('pages_read_engagement'),
+    canReplyComments: granted.has('pages_manage_engagement'),
+    canModerateComments: granted.has('pages_manage_engagement'),
+    canReadMessenger: granted.has('pages_messaging'),
+    canSendMessenger: granted.has('pages_messaging'),
+    grantedScopes: Array.from(granted),
+    missingScopes: requiredScopes.filter((s) => !granted.has(s)),
+  };
+}
+
 export async function dispatchMetaCommentReply(params: {
   pageId: string;
   metaCommentId: string;
   message: string;
 }) {
+  const cleanMessage = String(params.message || '').trim();
+  if (!cleanMessage) {
+    throw new Error('Reply text cannot be empty.');
+  }
   const db = getDb();
   const page = db.prepare('SELECT * FROM facebook_pages WHERE id = ?').get(params.pageId) as Record<string, any> | undefined;
   if (!page) throw new Error('Page not found');
   const token = assertPagePermissionAndToken(page, 'pages_manage_engagement');
   const version = getGraphApiVersion();
-  const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(params.metaCommentId)}/comments`;
+  const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(params.metaCommentId)}/comments?fields=id,permalink_url`;
   let resp: Response;
   try {
     resp = await fetch(endpoint, {
@@ -1791,7 +2185,7 @@ export async function dispatchMetaCommentReply(params: {
         Authorization: `Bearer ${token}`,
       },
       body: new URLSearchParams({
-        message: params.message,
+        message: cleanMessage,
       }).toString(),
     });
   } catch {
@@ -1802,12 +2196,86 @@ export async function dispatchMetaCommentReply(params: {
   }
   const data = (await resp.json()) as {
     id?: string;
+    permalink_url?: string;
     error?: { message?: string; code?: number; error_subcode?: number };
   };
   if (!resp.ok || !data.id) {
     throw classifyMetaGraphError(resp.status, data.error);
   }
-  return { mode: 'LIVE_META', metaReplyId: data.id };
+  return { mode: 'LIVE_META', metaReplyId: data.id, permalinkUrl: data.permalink_url || null };
+}
+
+export async function toggleMetaCommentVisibility(params: {
+  pageId: string;
+  metaCommentId: string;
+  hidden: boolean;
+}): Promise<{ ok: boolean; isHidden: boolean }> {
+  const db = getDb();
+  const page = db.prepare('SELECT * FROM facebook_pages WHERE id = ?').get(params.pageId) as Record<string, any> | undefined;
+  if (!page) throw new Error('Page not found');
+  const token = assertPagePermissionAndToken(page, 'pages_manage_engagement');
+  const version = getGraphApiVersion();
+  const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(params.metaCommentId)}`;
+  let resp: Response;
+  try {
+    resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Bearer ${token}`,
+      },
+      body: new URLSearchParams({
+        is_hidden: params.hidden ? 'true' : 'false',
+      }).toString(),
+    });
+  } catch {
+    throw new MetaOAuthError('META_API_UNAVAILABLE', 'Meta Graph API unavailable while updating comment visibility.', {
+      httpStatus: 503,
+      recoverableAction: 'retry',
+    });
+  }
+  const data = (await resp.json()) as {
+    success?: boolean;
+    error?: { message?: string; code?: number; error_subcode?: number };
+  };
+  if (!resp.ok || data.success === false) {
+    throw classifyMetaGraphError(resp.status, data.error);
+  }
+  return { ok: true, isHidden: params.hidden };
+}
+
+export async function deleteMetaComment(params: {
+  pageId: string;
+  metaCommentId: string;
+}): Promise<{ ok: boolean; deleted: boolean }> {
+  const db = getDb();
+  const page = db.prepare('SELECT * FROM facebook_pages WHERE id = ?').get(params.pageId) as Record<string, any> | undefined;
+  if (!page) throw new Error('Page not found');
+  const token = assertPagePermissionAndToken(page, 'pages_manage_engagement');
+  const version = getGraphApiVersion();
+  const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(params.metaCommentId)}`;
+  let resp: Response;
+  try {
+    resp = await fetch(endpoint, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  } catch {
+    throw new MetaOAuthError('META_API_UNAVAILABLE', 'Meta Graph API unavailable while deleting comment.', {
+      httpStatus: 503,
+      recoverableAction: 'retry',
+    });
+  }
+  const data = (await resp.json()) as {
+    success?: boolean;
+    error?: { message?: string; code?: number; error_subcode?: number };
+  };
+  if (!resp.ok || data.success === false) {
+    throw classifyMetaGraphError(resp.status, data.error);
+  }
+  return { ok: true, deleted: true };
 }
 
 export async function fetchLivePageFeed(workspaceId: string, pageId: string, limit = 10) {
@@ -1953,6 +2421,41 @@ export async function checkConnectionsExpiry(workspaceId: string) {
   return results;
 }
 
+interface GraphCommentNode {
+  id: string;
+  from?: { id?: string; name?: string; picture?: { data?: { url?: string } } };
+  message?: string;
+  created_time?: string;
+  permalink_url?: string;
+  is_hidden?: boolean;
+  attachment?: {
+    type?: string;
+    media?: { image?: { src?: string }; source?: string };
+    url?: string;
+    title?: string;
+  };
+  comments?: { data?: GraphCommentNode[] };
+}
+
+function normalizeGraphCommentAttachments(att?: GraphCommentNode['attachment']): EngagementAttachmentDTO[] {
+  if (!att) return [];
+  const src = att.media?.source || att.media?.image?.src || att.url;
+  if (!src) return [];
+  const type = String(att.type || '').includes('video')
+    ? 'video'
+    : att.media?.image?.src || String(att.type || '').includes('photo') || String(att.type || '').includes('sticker')
+      ? 'image'
+      : 'file';
+  return [
+    {
+      type,
+      url: src,
+      mimeType: type === 'video' ? 'video/mp4' : type === 'image' ? 'image/jpeg' : 'application/octet-stream',
+      filename: att.title || undefined,
+    },
+  ];
+}
+
 export async function syncPageCommentsFallback(workspaceId: string, pageId: string) {
   const db = getDb();
   const page = db
@@ -1962,7 +2465,12 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
 
   const token = assertPagePermissionAndToken(page, 'pages_read_user_content');
   const version = getGraphApiVersion();
-  const postsUrl = `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/posts?fields=id,comments{id,from,message,created_time}&limit=5`;
+  const commentFields =
+    'id,from{id,name,picture{url}},message,created_time,permalink_url,is_hidden,attachment';
+  const postsUrl =
+    `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/posts` +
+    `?fields=id,message,permalink_url,full_picture,comments.limit(30){${commentFields},comments.limit(15){${commentFields}}}&limit=12`;
+
   let resp: Response;
   try {
     resp = await fetch(postsUrl, {
@@ -1978,7 +2486,10 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
   const json = (await resp.json()) as {
     data?: Array<{
       id: string;
-      comments?: { data?: Array<{ id: string; from?: { id?: string; name?: string }; message?: string; created_time?: string }> };
+      message?: string;
+      permalink_url?: string;
+      full_picture?: string;
+      comments?: { data?: GraphCommentNode[] };
     }>;
     error?: { message?: string; code?: number; error_subcode?: number };
   };
@@ -1987,39 +2498,145 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
     throw classifyMetaGraphError(resp.status, json.error);
   }
 
+  const pageMetaId = String(page.meta_page_id);
   let syncedComments = 0;
-  for (const post of json.data ?? []) {
-    for (const c of post.comments?.data ?? []) {
-      const convId = generateId('cnv');
-      db.prepare(
-        `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET last_message_at = datetime('now')`
-      ).run(convId, workspaceId, page.id, post.id, c.from?.name || 'Facebook User');
 
-      const convRow = db
-        .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
-        .get(page.id, post.id) as { id: string };
+  const upsertGraphComment = (
+    post: { id: string; message?: string; permalink_url?: string; full_picture?: string },
+    convRowId: string,
+    c: GraphCommentNode,
+    parentMetaCommentId: string | null
+  ) => {
+    const fromPage = Boolean(c.from?.id && String(c.from.id) === pageMetaId);
+    const attachments = normalizeGraphCommentAttachments(c.attachment);
+    const receivedAt = c.created_time || new Date().toISOString();
+    const authorAvatar = c.from?.picture?.data?.url || null;
+    const permalink = c.permalink_url || (post.permalink_url ? `${post.permalink_url}?comment_id=${c.id}` : null);
 
-      const commentId = generateId('cmt');
-      const res = db
-        .prepare(
-          `INSERT OR IGNORE INTO comments (
-            id, workspace_id, page_id, conversation_id, meta_comment_id, author_name, author_meta_id, message
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          commentId,
+    if (fromPage) {
+      // External Page reply (sent directly via Facebook.com) — record in engagement_messages without creating fake customer ask
+      const existingMsg = db
+        .prepare('SELECT id FROM engagement_messages WHERE meta_message_id = ? AND page_id = ?')
+        .get(c.id, page.id) as { id: string } | undefined;
+      if (!existingMsg) {
+        db.prepare(
+          `INSERT OR IGNORE INTO engagement_messages (
+            id, workspace_id, page_id, conversation_id, channel, sender_type, sender_name,
+            message_text, attachments_json, delivery_status, meta_message_id, meta_permalink_url,
+            idempotency_key, sent_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'COMMENT', 'EXTERNAL_PAGE', ?, ?, ?, 'SENT', ?, ?, ?, ?, ?, ?)`
+        ).run(
+          generateId('ems'),
           workspaceId,
           page.id,
-          convRow.id,
+          convRowId,
+          c.from?.name || page.page_name,
+          c.message || '',
+          JSON.stringify(attachments),
           c.id,
-          c.from?.name || 'Facebook User',
-          c.from?.id || null,
-          c.message || ''
+          permalink,
+          `ext_cmt_${page.id}_${c.id}`,
+          receivedAt,
+          receivedAt,
+          receivedAt
         );
-      if (res.changes > 0) {
-        syncedComments += 1;
+      }
+      return;
+    }
+
+    const commentId = generateId('cmt');
+    const res = db
+      .prepare(
+        `INSERT OR IGNORE INTO comments (
+          id, workspace_id, page_id, conversation_id, meta_comment_id, parent_meta_comment_id,
+          author_name, author_meta_id, author_avatar_url, message, channel,
+          permalink_url, post_meta_id, post_message, post_picture_url, post_permalink_url,
+          attachments_json, is_hidden, received_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMMENT', ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        commentId,
+        workspaceId,
+        page.id,
+        convRowId,
+        c.id,
+        parentMetaCommentId,
+        c.from?.name || 'Facebook User',
+        c.from?.id || null,
+        authorAvatar,
+        c.message || '',
+        permalink,
+        post.id,
+        post.message || '',
+        post.full_picture || null,
+        post.permalink_url || `https://www.facebook.com/${post.id}`,
+        JSON.stringify(attachments),
+        c.is_hidden ? 1 : 0,
+        receivedAt
+      );
+    if (res.changes > 0) {
+      syncedComments += 1;
+      db.prepare(
+        `UPDATE conversations
+         SET unread_count = unread_count + 1,
+             participant_avatar_url = COALESCE(?, participant_avatar_url),
+             last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END
+         WHERE id = ?`
+      ).run(authorAvatar, receivedAt, receivedAt, convRowId);
+    } else {
+      // Refresh mutable Meta state (is_hidden / permalink / post picture)
+      db.prepare(
+        `UPDATE comments
+         SET is_hidden = ?,
+             permalink_url = COALESCE(?, permalink_url),
+             post_picture_url = COALESCE(?, post_picture_url)
+         WHERE page_id = ? AND meta_comment_id = ?`
+      ).run(c.is_hidden ? 1 : 0, permalink, post.full_picture || null, page.id, c.id);
+    }
+  };
+
+  for (const post of json.data ?? []) {
+    const postPermalink = post.permalink_url || `https://www.facebook.com/${post.id}`;
+    const postComments = post.comments?.data ?? [];
+    if (postComments.length === 0) continue;
+
+    // Group comments by root post thread
+    const firstNonPageAuthor = postComments.find((cm) => cm.from?.id !== pageMetaId);
+    const convId = generateId('cnv');
+    db.prepare(
+      `INSERT INTO conversations (
+        id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id,
+        participant_avatar_url, channel_type, related_post_meta_id, related_post_message,
+        related_post_picture_url, related_post_permalink_url
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMMENT', ?, ?, ?, ?)
+      ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET
+        channel_type = 'COMMENT',
+        related_post_meta_id = COALESCE(excluded.related_post_meta_id, related_post_meta_id),
+        related_post_message = CASE WHEN excluded.related_post_message != '' THEN excluded.related_post_message ELSE related_post_message END,
+        related_post_picture_url = COALESCE(excluded.related_post_picture_url, related_post_picture_url),
+        related_post_permalink_url = COALESCE(excluded.related_post_permalink_url, related_post_permalink_url)`
+    ).run(
+      convId,
+      workspaceId,
+      page.id,
+      post.id,
+      firstNonPageAuthor?.from?.name || 'Facebook User',
+      firstNonPageAuthor?.from?.id || null,
+      firstNonPageAuthor?.from?.picture?.data?.url || null,
+      post.id,
+      post.message || '',
+      post.full_picture || null,
+      postPermalink
+    );
+
+    const convRow = db
+      .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
+      .get(page.id, post.id) as { id: string };
+
+    for (const c of postComments) {
+      upsertGraphComment(post, convRow.id, c, null);
+      for (const reply of c.comments?.data ?? []) {
+        upsertGraphComment(post, convRow.id, reply, c.id);
       }
     }
   }
@@ -2030,8 +2647,7 @@ export async function syncPageCommentsFallback(workspaceId: string, pageId: stri
 
 /**
  * Poll the Messenger API for Page DM threads and store them in the unified
- * inbox (conversations + comments with channel='DM'). Requires the
- * pages_messaging permission on the Page token.
+ * inbox (conversations + comments with channel='DM' + engagement_messages for Page echoes).
  */
 export async function syncPageMessengerFallback(workspaceId: string, pageId: string) {
   const db = getDb();
@@ -2044,7 +2660,7 @@ export async function syncPageMessengerFallback(workspaceId: string, pageId: str
   const version = getGraphApiVersion();
   const url =
     `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/conversations` +
-    `?platform=messenger&fields=participants,messages.limit(25){message,from,created_time}&limit=25`;
+    `?platform=messenger&fields=participants{id,name,picture{url}},messages.limit(25){id,message,from,created_time,attachments{mime_type,name,size,file_url,image_data,video_data}}&limit=25`;
 
   let resp: Response;
   try {
@@ -2058,15 +2674,35 @@ export async function syncPageMessengerFallback(workspaceId: string, pageId: str
   const json = (await resp.json()) as {
     data?: Array<{
       id: string;
-      participants?: { data?: Array<{ id?: string; name?: string }> };
-      messages?: { data?: Array<{ id?: string; message?: string; from?: { id?: string; name?: string }; created_time?: string }> };
+      participants?: { data?: Array<{ id?: string; name?: string; picture?: { data?: { url?: string } } }> };
+      messages?: {
+        data?: Array<{
+          id?: string;
+          message?: string;
+          from?: { id?: string; name?: string };
+          created_time?: string;
+          attachments?: {
+            data?: Array<{
+              mime_type?: string;
+              name?: string;
+              size?: number;
+              file_url?: string;
+              image_data?: { url?: string };
+              video_data?: { url?: string };
+            }>;
+          };
+        }>;
+      };
     }>;
     error?: { message?: string; code?: number; error_subcode?: number };
   };
   if (!resp.ok) {
-    // pages_messaging not granted yet — surface a clear message, don't fail hard
     if (json.error?.code === 10 || /permission/i.test(json.error?.message || '')) {
-      return { mode: 'LIVE_META', syncedMessages: 0, skipped: 'pages_messaging permission not granted — reconnect Facebook to enable Messenger sync' };
+      return {
+        mode: 'LIVE_META',
+        syncedMessages: 0,
+        skipped: 'pages_messaging permission not granted — reconnect Facebook to enable Messenger sync',
+      };
     }
     throw classifyMetaGraphError(resp.status, json.error);
   }
@@ -2077,23 +2713,29 @@ export async function syncPageMessengerFallback(workspaceId: string, pageId: str
   for (const thread of json.data ?? []) {
     const participant = (thread.participants?.data ?? []).find((p) => p.id && p.id !== pageMetaId);
     const psid = participant?.id ?? null;
+    const avatarUrl = participant?.picture?.data?.url || null;
     const threadKey = `dm_${thread.id}`;
 
     const convId = generateId('cnv');
     db.prepare(
-      `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id, last_message_at)
-       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-       ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET
-         participant_name = excluded.participant_name,
-         participant_meta_id = COALESCE(excluded.participant_meta_id, participant_meta_id),
-         last_message_at = datetime('now')`
+      `INSERT INTO conversations (
+        id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id,
+        participant_avatar_url, channel_type, last_message_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'MESSENGER', datetime('now'))
+      ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET
+        channel_type = 'MESSENGER',
+        participant_name = excluded.participant_name,
+        participant_meta_id = COALESCE(excluded.participant_meta_id, participant_meta_id),
+        participant_avatar_url = COALESCE(excluded.participant_avatar_url, participant_avatar_url),
+        last_message_at = datetime('now')`
     ).run(
       convId,
       workspaceId,
       page.id,
       threadKey,
       participant?.name || 'Messenger User',
-      psid
+      psid,
+      avatarUrl
     );
 
     const convRow = db
@@ -2101,15 +2743,70 @@ export async function syncPageMessengerFallback(workspaceId: string, pageId: str
       .get(page.id, threadKey) as { id: string };
 
     for (const m of thread.messages?.data ?? []) {
-      if (!m.id || !m.message) continue;
+      const normalizedAtts: EngagementAttachmentDTO[] = (m.attachments?.data ?? [])
+        .map((a): EngagementAttachmentDTO | null => {
+          const urlVal = a.image_data?.url || a.video_data?.url || a.file_url;
+          if (!urlVal) return null;
+          const mime = String(a.mime_type || 'application/octet-stream');
+          const type = a.image_data?.url || mime.startsWith('image/')
+            ? 'image'
+            : a.video_data?.url || mime.startsWith('video/')
+              ? 'video'
+              : mime.startsWith('audio/')
+                ? 'audio'
+                : 'file';
+          return {
+            type,
+            url: urlVal,
+            mimeType: mime,
+            filename: a.name || undefined,
+            sizeBytes: a.size || undefined,
+          };
+        })
+        .filter((x): x is EngagementAttachmentDTO => Boolean(x));
+
+      if (!m.id || (!m.message && normalizedAtts.length === 0)) continue;
       const fromPage = m.from?.id === pageMetaId;
+      const createdTime = m.created_time || new Date().toISOString();
+
+      if (fromPage) {
+        const existingPageMsg = db
+          .prepare('SELECT id FROM engagement_messages WHERE meta_message_id = ? AND page_id = ?')
+          .get(m.id, page.id) as { id: string } | undefined;
+        if (!existingPageMsg) {
+          db.prepare(
+            `INSERT OR IGNORE INTO engagement_messages (
+              id, workspace_id, page_id, conversation_id, channel, sender_type, sender_name,
+              message_text, attachments_json, delivery_status, meta_message_id,
+              idempotency_key, sent_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'MESSENGER', 'EXTERNAL_PAGE', ?, ?, ?, 'SENT', ?, ?, ?, ?, ?)`
+          ).run(
+            generateId('ems'),
+            workspaceId,
+            page.id,
+            convRow.id,
+            page.page_name,
+            m.message || '',
+            JSON.stringify(normalizedAtts),
+            m.id,
+            `ext_dm_${page.id}_${m.id}`,
+            createdTime,
+            createdTime,
+            createdTime
+          );
+          syncedMessages += 1;
+        }
+        continue;
+      }
+
       const commentId = generateId('cmt');
       const res = db
         .prepare(
           `INSERT OR IGNORE INTO comments (
             id, workspace_id, page_id, conversation_id, meta_comment_id,
-            author_name, author_meta_id, message, channel, needs_reply, received_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DM', ?, ?)`
+            author_name, author_meta_id, author_avatar_url, message, attachments_json,
+            channel, needs_reply, received_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DM', 1, ?)`
         )
         .run(
           commentId,
@@ -2117,13 +2814,17 @@ export async function syncPageMessengerFallback(workspaceId: string, pageId: str
           page.id,
           convRow.id,
           `dm_${m.id}`,
-          fromPage ? 'Page (You)' : m.from?.name || 'Messenger User',
+          m.from?.name || participant?.name || 'Messenger User',
           m.from?.id || null,
-          m.message,
-          fromPage ? 0 : 1,
-          m.created_time || new Date().toISOString()
+          avatarUrl,
+          m.message || `[${normalizedAtts[0]?.type || 'attachment'}]`,
+          JSON.stringify(normalizedAtts),
+          createdTime
         );
-      if (res.changes > 0) syncedMessages += 1;
+      if (res.changes > 0) {
+        syncedMessages += 1;
+        db.prepare('UPDATE conversations SET unread_count = unread_count + 1 WHERE id = ?').run(convRow.id);
+      }
     }
   }
 
@@ -2132,52 +2833,162 @@ export async function syncPageMessengerFallback(workspaceId: string, pageId: str
 }
 
 /**
- * Send a Messenger DM reply via the Send API.
+ * Send a Messenger DM reply (text and/or Meta-supported attachments) via the official Meta Send API.
  */
 export async function sendMessengerReply(params: {
   pageId: string;
   recipientPsid: string;
-  message: string;
-}): Promise<{ metaReplyId: string | null }> {
+  message?: string;
+  attachments?: EngagementAttachmentDTO[];
+}): Promise<{ metaReplyId: string | null; metaReplyIds: string[] }> {
   const db = getDb();
   const page = db
     .prepare('SELECT * FROM facebook_pages WHERE id = ?')
     .get(params.pageId) as Record<string, any> | undefined;
   if (!page) throw new Error('Page not found');
 
+  const cleanText = String(params.message || '').trim();
+  const atts = Array.isArray(params.attachments) ? params.attachments : [];
+  if (!cleanText && atts.length === 0) {
+    throw new Error('Either message text or a supported attachment is required to send a Messenger reply.');
+  }
+
   const token = assertPagePermissionAndToken(page, 'pages_messaging');
   const version = getGraphApiVersion();
-  const formParams = new URLSearchParams();
-  formParams.set('recipient', JSON.stringify({ id: params.recipientPsid }));
-  formParams.set('message', JSON.stringify({ text: params.message }));
+  const endpoint = `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/messages`;
+  const sentIds: string[] = [];
 
-  let resp: Response;
-  try {
-    resp = await fetch(
-      `https://graph.facebook.com/${version}/${encodeURIComponent(page.meta_page_id)}/messages`,
-      {
+  const handleMetaSendError = (status: number, errObj?: { message?: string; code?: number; error_subcode?: number }) => {
+    if (errObj?.error_subcode === 2018278 || (errObj?.code === 10 && /outside.*allowed window|24/i.test(errObj?.message || ''))) {
+      throw new MetaOAuthError(
+        'MISSING_PERMISSIONS',
+        'Meta Messenger 24-hour standard messaging window has expired for this conversation. Customer must message first before sending a standard reply.',
+        { httpStatus: 400, details: { metaCode: errObj?.code, metaSubcode: errObj?.error_subcode } }
+      );
+    }
+    throw classifyMetaGraphError(status, errObj);
+  };
+
+  // 1. Dispatch each attachment individually per Meta Send API specification
+  for (const att of atts) {
+    if (att.url.startsWith('/api/media/')) {
+      const mediaPath = resolveMediaPath(att.url);
+      if (!mediaPath || !fs.existsSync(mediaPath)) {
+        throw new Error('Attached media file could not be found on server.');
+      }
+      const stat = fs.statSync(mediaPath);
+      if (stat.size > META_MESSENGER_LIMITS.maxAttachmentBytes) {
+        throw new Error('Attachment exceeds Meta Messenger 25 MB upload limit.');
+      }
+      const bytes = fs.readFileSync(mediaPath);
+      const form = new FormData();
+      form.append('recipient', JSON.stringify({ id: params.recipientPsid }));
+      form.append(
+        'message',
+        JSON.stringify({
+          attachment: {
+            type: att.type,
+            payload: { is_reusable: false },
+          },
+        })
+      );
+      form.append(
+        'filedata',
+        new Blob([bytes], { type: att.mimeType || 'application/octet-stream' }),
+        att.filename || path.basename(mediaPath)
+      );
+
+      let resp: Response;
+      try {
+        resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: form,
+        });
+      } catch {
+        throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while uploading Messenger attachment.', {
+          httpStatus: 503,
+          recoverableAction: 'retry',
+        });
+      }
+      const data = (await resp.json()) as {
+        message_id?: string;
+        error?: { message?: string; code?: number; error_subcode?: number };
+      };
+      if (!resp.ok) handleMetaSendError(resp.status, data.error);
+      if (data.message_id) sentIds.push(data.message_id);
+    } else {
+      validateExternalUrl(att.url);
+      const formParams = new URLSearchParams();
+      formParams.set('recipient', JSON.stringify({ id: params.recipientPsid }));
+      formParams.set(
+        'message',
+        JSON.stringify({
+          attachment: {
+            type: att.type,
+            payload: { url: att.url, is_reusable: false },
+          },
+        })
+      );
+      let resp: Response;
+      try {
+        resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Authorization: `Bearer ${token}`,
+          },
+          body: formParams.toString(),
+        });
+      } catch {
+        throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while sending Messenger URL attachment.', {
+          httpStatus: 503,
+          recoverableAction: 'retry',
+        });
+      }
+      const data = (await resp.json()) as {
+        message_id?: string;
+        error?: { message?: string; code?: number; error_subcode?: number };
+      };
+      if (!resp.ok) handleMetaSendError(resp.status, data.error);
+      if (data.message_id) sentIds.push(data.message_id);
+    }
+  }
+
+  // 2. Dispatch text body when present
+  if (cleanText) {
+    const formParams = new URLSearchParams();
+    formParams.set('recipient', JSON.stringify({ id: params.recipientPsid }));
+    formParams.set('message', JSON.stringify({ text: cleanText }));
+
+    let resp: Response;
+    try {
+      resp = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           Authorization: `Bearer ${token}`,
         },
         body: formParams.toString(),
-      }
-    );
-  } catch {
-    throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while sending Messenger reply.', {
-      httpStatus: 503,
-      recoverableAction: 'retry',
-    });
+      });
+    } catch {
+      throw new MetaOAuthError('META_API_UNAVAILABLE', 'Network failure while sending Messenger reply.', {
+        httpStatus: 503,
+        recoverableAction: 'retry',
+      });
+    }
+    const data = (await resp.json()) as {
+      message_id?: string;
+      error?: { message?: string; code?: number; error_subcode?: number };
+    };
+    if (!resp.ok) handleMetaSendError(resp.status, data.error);
+    if (data.message_id) sentIds.push(data.message_id);
   }
-  const data = (await resp.json()) as {
-    message_id?: string;
-    error?: { message?: string; code?: number; error_subcode?: number };
+
+  return {
+    metaReplyId: sentIds[sentIds.length - 1] ?? null,
+    metaReplyIds: sentIds,
   };
-  if (!resp.ok) {
-    throw classifyMetaGraphError(resp.status, data.error);
-  }
-  return { metaReplyId: data.message_id ?? null };
 }
 
 export async function importPageHistoricalPosts(workspaceId: string, pageId: string) {

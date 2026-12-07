@@ -1,22 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { useAutoRefresh } from '../useAutoRefresh.ts';
 import {
-  MessageSquare,
-  Send,
-  ShieldAlert,
-  CheckCircle2,
   Download,
+  PhoneCall,
   Plus,
   Search,
-  RefreshCw,
   HelpCircle,
   Sparkles,
-  PhoneCall,
+  TrendingUp,
 } from 'lucide-react';
 import { ApiClient } from '../api.ts';
 import { PageSummary } from './DashboardAndPages.tsx';
 import { KpiCard } from '../components/KpiCard.tsx';
 import { KpiSeriesPoint } from '../utils/kpiMetrics.ts';
+import { HybridEngagementCenter } from '../components/HybridEngagementCenter.tsx';
 import { LEAD_CATEGORIES } from '../../shared/types.ts';
 
 export const CommunityInboxView: React.FC<{
@@ -27,91 +23,29 @@ export const CommunityInboxView: React.FC<{
   const [subTab, setSubTab] = useState<'threads' | 'questions'>('threads');
   const [conversations, setConversations] = useState<Array<Record<string, any>>>([]);
   const [questions, setQuestions] = useState<Array<Record<string, any>>>([]);
-  const [statusFilter, setStatusFilter] = useState('ALL');
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
-
-  // Safe test simulator for testing autonomous reply, memory, and safety escalation
-  const [simPageId, setSimPageId] = useState(selectedPageId !== 'all' ? selectedPageId : pages[0]?.id || '');
-  const [simAuthor, setSimAuthor] = useState('Jordan Lee');
-  const [simThreadId, setSimThreadId] = useState('');
-  const [simMessage, setSimMessage] = useState('');
-  const [simRunning, setSimRunning] = useState(false);
-  const [syncing, setSyncing] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (selectedPageId !== 'all') setSimPageId(selectedPageId);
-    else if (!simPageId && pages[0]?.id) setSimPageId(pages[0].id);
-  }, [selectedPageId, pages]);
+  const activeQuestionPageId = selectedPageId !== 'all' ? selectedPageId : pages[0]?.id || '';
 
-  const load = async () => {
-    const q = new URLSearchParams();
-    if (selectedPageId !== 'all') q.set('pageId', selectedPageId);
-    if (statusFilter !== 'ALL') q.set('status', statusFilter);
+  const loadQuestions = async () => {
     const qPage = selectedPageId !== 'all' ? `?pageId=${selectedPageId}` : '';
-    const [convRes, qRes] = await Promise.all([
-      api.get<{ conversations: Array<Record<string, any>> }>(`/api/community/conversations?${q.toString()}`),
-      api.get<{ questions: Array<Record<string, any>> }>(`/api/community/questions${qPage}`),
-    ]);
-    setConversations(convRes.conversations);
-    setQuestions(qRes.questions);
+    const qRes = await api.get<{ questions: Array<Record<string, any>> }>(`/api/community/questions${qPage}`);
+    setQuestions(qRes.questions || []);
   };
 
   useEffect(() => {
-    void load();
-  }, [selectedPageId, statusFilter]);
-
-  useAutoRefresh(load, 60_000);
-
-  const handleSimulate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!simPageId || !simMessage.trim()) return;
-    setSimRunning(true);
-    setFeedback(null);
-    try {
-      const res = await api.post<any>('/api/community/simulate-comment', {
-        pageId: simPageId,
-        authorName: simAuthor,
-        message: simMessage,
-        threadId: simThreadId || undefined,
-      });
-      setSimThreadId(res.conversationId || simThreadId || '');
-      setSimMessage('');
-      setFeedback(`Comment processed: ${res.result?.status || 'Done'}`);
-      await load();
-    } catch (err: any) {
-      setFeedback(err.message);
-    } finally {
-      setSimRunning(false);
-    }
-  };
-
-  const handleSyncFallback = async () => {
-    if (!simPageId) return;
-    setSyncing(true);
-    setFeedback(null);
-    try {
-      const res = await api.post<any>('/api/community/sync-fallback', { pageId: simPageId });
-      setFeedback(
-        `Graph API polling fallback completed (${res.mode || 'LIVE_META'}): ${res.importedCount ?? 0} new comment(s) synced.`
-      );
-      await load();
-    } catch (err: any) {
-      setFeedback(err.message);
-    } finally {
-      setSyncing(false);
-    }
-  };
+    void loadQuestions();
+  }, [selectedPageId]);
 
   const handleExtractQuestions = async () => {
-    if (!simPageId) return;
+    if (!activeQuestionPageId) return;
     setExtracting(true);
     setFeedback(null);
     try {
-      const res = await api.post<any>('/api/community/questions/extract', { pageId: simPageId });
+      const res = await api.post<any>('/api/community/questions/extract', { pageId: activeQuestionPageId });
       setFeedback(`Extracted ${res.extracted ?? 0} recurring audience question(s)/objection(s).`);
-      await load();
+      await loadQuestions();
     } catch (err: any) {
       setFeedback(err.message);
     } finally {
@@ -124,181 +58,102 @@ export const CommunityInboxView: React.FC<{
     try {
       const res = await api.post<any>(`/api/community/questions/${questionId}/draft-post`);
       setFeedback(`Drafted post "${res.content?.headline || 'New draft'}" into the Publishing Queue.`);
-      await load();
+      await loadQuestions();
     } catch (err: any) {
       setFeedback(err.message);
     }
   };
 
-  const handleManualReply = async (commentId: string) => {
-    const txt = replyDrafts[commentId];
-    if (!txt?.trim()) return;
-    setFeedback(null);
-    try {
-      await api.post(`/api/community/comments/${commentId}/reply`, { replyText: txt });
-      setReplyDrafts({ ...replyDrafts, [commentId]: '' });
-      await load();
-    } catch (err: any) {
-      setFeedback(err.message);
-    }
-  };
+  const openCount = conversations.filter((c) => c.status === 'OPEN').length;
+  const escalatedCount = conversations.filter((c) => c.needs_attention || c.status === 'ESCALATED').length;
+  const resolvedCount = conversations.filter((c) => c.status === 'RESOLVED' || c.ownership_state === 'RESOLVED').length;
+  const humanCount = conversations.filter((c) => c.ownership_state === 'HUMAN_MANAGED' || c.ai_paused).length;
+  const draftedFaqCount = questions.filter((q) => Boolean(q.drafted_content_id)).length;
+  const maxQuestionFreq = Math.max(1, ...questions.map((q) => Number(q.frequency_count || 1)));
+  const statusBars: KpiSeriesPoint[] = [
+    { label: 'Open', value: openCount },
+    { label: 'Human', value: humanCount },
+    { label: 'Attention', value: escalatedCount },
+    { label: 'Resolved', value: resolvedCount },
+  ];
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-[var(--text-primary)]">Community Inbox &amp; Audience Questions</h1>
+          <h1 className="text-2xl font-semibold text-[var(--text-primary)]">
+            Hybrid Customer Engagement Center
+          </h1>
           <p className="text-sm text-[var(--text-muted)] mt-0.5">
-            Autonomous comment replies grounded in verified Page Knowledge, Graph fallback sync, and recurring FAQ extraction.
+            Unified manual Facebook comments &amp; Messenger inbox alongside conversation-level AI Autopilot and FAQ insights.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="segmented-track flex gap-1 p-1 rounded-xl">
           <button
             type="button"
-            onClick={handleSyncFallback}
-            disabled={syncing || !simPageId}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs cursor-pointer"
+            onClick={() => setSubTab('threads')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+              subTab === 'threads' ? 'segmented-item-active' : 'segmented-item-idle'
+            }`}
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent-cyan)] ${syncing ? 'animate-spin' : ''}`} />
-            <span>{syncing ? 'Syncing...' : 'Sync Graph Comments'}</span>
+            Engagement Inbox ({conversations.length})
           </button>
-
-          <div className="segmented-track flex gap-1 p-1 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setSubTab('threads')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
-                subTab === 'threads' ? 'segmented-item-active' : 'segmented-item-idle'
-              }`}
-            >
-              Threads ({conversations.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('questions')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
-                subTab === 'questions' ? 'segmented-item-active' : 'segmented-item-idle'
-              }`}
-            >
-              Audience Question Bank ({questions.length})
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('questions')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+              subTab === 'questions' ? 'segmented-item-active' : 'segmented-item-idle'
+            }`}
+          >
+            Audience Question Bank ({questions.length})
+          </button>
         </div>
       </div>
 
-      {(() => {
-        const openCount = conversations.filter((c) => c.status === 'OPEN').length;
-        const escalatedCount = conversations.filter((c) => c.status === 'ESCALATED').length;
-        const resolvedCount = conversations.filter((c) => c.status === 'RESOLVED').length;
-        const draftedFaqCount = questions.filter((q) => Boolean(q.drafted_content_id)).length;
-        const statusBars: KpiSeriesPoint[] = [
-          { label: 'Open', value: openCount },
-          { label: 'Escalated', value: escalatedCount },
-          { label: 'Resolved', value: resolvedCount },
-        ];
-        return (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 items-stretch">
-            <KpiCard
-              title="Comment Threads"
-              value={conversations.length}
-              visualization={conversations.length > 0 ? 'bar' : 'none'}
-              series={statusBars}
-              comparisonLabel={`${openCount} open · ${resolvedCount} resolved`}
-              chartColor="cyan"
-            />
-            <KpiCard
-              title="Resolution Rate"
-              value={
-                conversations.length > 0 ? Math.round((resolvedCount / conversations.length) * 100) : 0
-              }
-              unit="%"
-              tone={resolvedCount > 0 ? 'success' : 'default'}
-              visualization={conversations.length > 0 ? 'ring' : 'none'}
-              progress={conversations.length > 0 ? { value: resolvedCount, max: conversations.length } : null}
-              comparisonLabel={conversations.length > 0 ? `${resolvedCount}/${conversations.length} closed` : 'No threads yet'}
-              chartColor="teal"
-            />
-            <KpiCard
-              title="Safety Escalations"
-              value={escalatedCount}
-              tone={escalatedCount > 0 ? 'warning' : 'default'}
-              visualization={conversations.length > 0 ? 'progress' : 'none'}
-              progress={
-                conversations.length > 0
-                  ? { value: escalatedCount, max: conversations.length, label: 'Escalated' }
-                  : null
-              }
-              comparisonLabel={escalatedCount > 0 ? 'Human review needed' : 'No safety flags'}
-              chartColor={escalatedCount > 0 ? 'warning' : 'teal'}
-            />
-            <KpiCard
-              title="Audience FAQs"
-              value={questions.length}
-              visualization={questions.length > 0 ? 'progress' : 'none'}
-              progress={
-                questions.length > 0 ? { value: draftedFaqCount, max: questions.length, label: 'Drafted' } : null
-              }
-              comparisonLabel={`${draftedFaqCount} turned into drafts`}
-              chartColor="cyan"
-            />
-          </div>
-        );
-      })()}
-
-      <form onSubmit={handleSimulate} className="surface-card rounded-2xl p-5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-3">
-          <label className="block text-xs text-[var(--text-secondary)] mb-1">Page</label>
-          <select
-            value={simPageId}
-            onChange={(e) => setSimPageId(e.target.value)}
-            className="app-input w-full px-3 py-2 rounded-lg text-xs"
-          >
-            {pages.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.page_name}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="md:col-span-2">
-          <label className="block text-xs text-[var(--text-secondary)] mb-1">Visitor Name</label>
-          <input
-            value={simAuthor}
-            onChange={(e) => setSimAuthor(e.target.value)}
-            className="app-input w-full px-3 py-2 rounded-lg text-xs"
-          />
-        </div>
-        <div className="md:col-span-2">
-          <label className="block text-xs text-[var(--text-secondary)] mb-1">Thread Key (memory)</label>
-          <input
-            value={simThreadId}
-            onChange={(e) => setSimThreadId(e.target.value)}
-            placeholder="e.g. post_42_user1"
-            className="app-input w-full px-3 py-2 rounded-lg text-xs"
-          />
-        </div>
-        <div className="md:col-span-3">
-          <label className="block text-xs text-[var(--text-secondary)] mb-1">Incoming Comment (Test Webhook/Poll)</label>
-          <input
-            required
-            value={simMessage}
-            onChange={(e) => setSimMessage(e.target.value)}
-            placeholder="How much does your enterprise plan cost?"
-            className="app-input w-full px-3 py-2 rounded-lg text-xs"
-          />
-        </div>
-        <div className="md:col-span-2">
-          <button
-            type="submit"
-            disabled={simRunning || !simPageId}
-            className="btn-primary w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs cursor-pointer"
-          >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>{simRunning ? 'Processing...' : 'Ingest Comment'}</span>
-          </button>
-        </div>
-      </form>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 items-stretch">
+        <KpiCard
+          title="Active Conversations"
+          value={conversations.length}
+          visualization={conversations.length > 0 ? 'bar' : 'none'}
+          series={statusBars}
+          comparisonLabel={`${openCount} open · ${humanCount} human managed`}
+          chartColor="cyan"
+        />
+        <KpiCard
+          title="Resolution Rate"
+          value={conversations.length > 0 ? Math.round((resolvedCount / conversations.length) * 100) : 0}
+          unit="%"
+          tone={resolvedCount > 0 ? 'success' : 'default'}
+          visualization={conversations.length > 0 ? 'ring' : 'none'}
+          progress={conversations.length > 0 ? { value: resolvedCount, max: conversations.length } : null}
+          comparisonLabel={conversations.length > 0 ? `${resolvedCount}/${conversations.length} closed` : 'No threads yet'}
+          chartColor="teal"
+        />
+        <KpiCard
+          title="Needs Attention"
+          value={escalatedCount}
+          tone={escalatedCount > 0 ? 'warning' : 'default'}
+          visualization={conversations.length > 0 ? 'progress' : 'none'}
+          progress={
+            conversations.length > 0
+              ? { value: escalatedCount, max: conversations.length, label: 'Escalated / Failed' }
+              : null
+          }
+          comparisonLabel={escalatedCount > 0 ? 'Operator review needed' : 'No escalations or send errors'}
+          chartColor={escalatedCount > 0 ? 'warning' : 'teal'}
+        />
+        <KpiCard
+          title="Audience FAQs"
+          value={questions.length}
+          visualization={questions.length > 0 ? 'progress' : 'none'}
+          progress={
+            questions.length > 0 ? { value: draftedFaqCount, max: questions.length, label: 'Drafted' } : null
+          }
+          comparisonLabel={`${draftedFaqCount} turned into drafts`}
+          chartColor="cyan"
+        />
+      </div>
 
       {feedback && (
         <div className="px-4 py-2.5 rounded-xl banner-info text-xs">
@@ -315,8 +170,8 @@ export const CommunityInboxView: React.FC<{
             <button
               type="button"
               onClick={handleExtractQuestions}
-              disabled={extracting || !simPageId}
-              className="btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs cursor-pointer"
+              disabled={extracting || !activeQuestionPageId}
+              className="btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs whitespace-nowrap cursor-pointer"
             >
               <HelpCircle className="w-3.5 h-3.5" />
               <span>{extracting ? 'Clustering...' : 'Extract Recurring Questions'}</span>
@@ -329,157 +184,58 @@ export const CommunityInboxView: React.FC<{
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {questions.map((q) => (
-                <div key={q.id} className="surface-card rounded-2xl p-5 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2 text-[var(--text-muted)]">
-                    <span className="font-mono text-[var(--accent-cyan)]">
-                      {q.question_type} · {q.page_name}
-                    </span>
-                    <span className="tabular-nums font-mono text-[var(--text-secondary)]">
-                      Seen {q.frequency_count}x · {q.status}
-                    </span>
+              {questions.map((q) => {
+                const freq = Number(q.frequency_count || 1);
+                const intensityPct = Math.max(8, Math.round((freq / maxQuestionFreq) * 100));
+                return (
+                  <div key={q.id} className="surface-card rounded-2xl p-5 space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-2 text-[var(--text-muted)]">
+                      <span className="font-mono text-[var(--accent-cyan)]">
+                        {q.question_type} · {q.page_name}
+                      </span>
+                      <span className="tabular-nums font-mono text-[var(--text-secondary)]">
+                        Seen {freq}x · {q.status}
+                      </span>
+                    </div>
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">{q.question_text}</div>
+                    <div className="h-1.5 w-full rounded-sm bg-[var(--bg-inset)] overflow-hidden">
+                      <div
+                        className="h-full rounded-sm bg-[var(--accent-cyan)]"
+                        style={{ width: `${intensityPct}%` }}
+                      />
+                    </div>
+                    <div className="text-[var(--text-secondary)]">Suggested angle: {q.suggested_post_angle}</div>
+                    <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between">
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        {q.drafted_content_id ? 'Draft created in Queue' : 'Unaddressed audience demand'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleDraftFromQuestion(q.id)}
+                        className="btn-accent-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium whitespace-nowrap cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Draft Post</span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-sm font-semibold text-[var(--text-primary)]">{q.question_text}</div>
-                  <div className="text-[var(--text-secondary)]">Suggested angle: {q.suggested_post_angle}</div>
-                  <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {q.drafted_content_id ? 'Draft created in Queue' : 'Unaddressed audience demand'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleDraftFromQuestion(q.id)}
-                      className="btn-accent-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Draft Post</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
       ) : (
-        <>
-          <div className="segmented-track flex flex-wrap gap-1.5 p-1 rounded-xl w-fit">
-            {['ALL', 'OPEN', 'ESCALATED', 'RESOLVED'].map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setStatusFilter(st)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
-                  statusFilter === st ? 'segmented-item-active' : 'segmented-item-idle'
-                }`}
-              >
-                {st}
-              </button>
-            ))}
-          </div>
-
-          {conversations.length === 0 ? (
-            <div className="surface-card rounded-2xl p-10 text-center text-sm text-[var(--text-muted)]">
-              No comment threads recorded yet. Live Meta webhooks or test comments above will appear here.
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {conversations.map((conv) => (
-                <div key={conv.id} className="surface-card rounded-2xl p-6 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border-default)]">
-                    <div>
-                      <div className="text-sm font-semibold text-[var(--text-primary)]">{conv.participant_name}</div>
-                      <div className="text-xs text-[var(--text-muted)] mt-0.5">
-                        {conv.page_name} · Topic: {conv.topic_tag || 'General'} · Status:{' '}
-                        <span
-                          className={
-                            conv.status === 'ESCALATED'
-                              ? 'text-[var(--status-warning-text)] font-medium'
-                              : 'text-[var(--status-success-text)]'
-                          }
-                        >
-                          {conv.status}
-                        </span>
-                      </div>
-                    </div>
-                    {conv.status !== 'RESOLVED' && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await api.post(`/api/community/conversations/${conv.id}/resolve`);
-                          await load();
-                        }}
-                        className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Mark Resolved</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {conv.context_summary && (
-                    <div className="text-xs text-[var(--text-secondary)]">Memory summary: {conv.context_summary}</div>
-                  )}
-
-                  <div className="space-y-3">
-                    {(conv.messages ?? []).map((m: any) => (
-                      <div key={m.id} className="surface-inset p-4 rounded-xl space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-                          <span>
-                            <strong className="text-[var(--text-primary)]">{m.author_name}</strong>
-                            {m.channel === 'DM' && (
-                              <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-[var(--accent-cyan)]/15 text-[var(--accent-cyan)] border border-[var(--accent-cyan)]/30">
-                                DM
-                              </span>
-                            )}{' '}
-                            · {m.intent || 'comment'} ·{' '}
-                            {m.sentiment} · {m.language}
-                            {m.is_buying_intent ? ' · Buying Intent' : ''}
-                          </span>
-                          <span className="font-mono text-[var(--text-secondary)]">{m.reply_status}</span>
-                        </div>
-                        <p className="text-sm text-[var(--text-primary)]">{m.message}</p>
-
-                        {m.requires_human_escalation === 1 && (
-                          <div className="flex items-center gap-2 text-xs text-[var(--status-warning-text)]">
-                            <ShieldAlert className="w-4 h-4 shrink-0" />
-                            <span>Escalated to operator ({m.escalation_category || 'Safety policy'})</span>
-                          </div>
-                        )}
-
-                        {m.reply_text ? (
-                          <div className="mt-2 pt-2 border-t border-[var(--border-subtle)] text-xs text-[var(--status-info-text)]">
-                            <span className="text-[var(--text-muted)]">Reply ({m.reply_mode}): </span>
-                            {m.reply_text}
-                          </div>
-                        ) : (
-                          <div className="flex gap-2 pt-2">
-                            <input
-                              value={replyDrafts[m.id] || ''}
-                              onChange={(e) => setReplyDrafts({ ...replyDrafts, [m.id]: e.target.value })}
-                              placeholder="Write operator reply..."
-                              className="app-input flex-1 px-3 py-1.5 rounded-lg text-xs"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => handleManualReply(m.id)}
-                              className="btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                              <span>Send Reply</span>
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </>
+        <HybridEngagementCenter
+          api={api}
+          pages={pages}
+          selectedPageId={selectedPageId}
+          onConversationsLoaded={setConversations}
+        />
       )}
     </div>
   );
 };
+
 
 export const LeadCenterView: React.FC<{
   api: ApiClient;
@@ -549,6 +305,19 @@ export const LeadCenterView: React.FC<{
     URL.revokeObjectURL(url);
   };
 
+  const newCount = leads.filter((l) => l.status === 'NEW').length;
+  const contactedCount = leads.filter((l) => l.status === 'CONTACTED').length;
+  const qualifiedOnlyCount = leads.filter((l) => l.status === 'QUALIFIED').length;
+  const convertedCount = leads.filter((l) => l.status === 'CONVERTED').length;
+  const maxStage = Math.max(1, newCount, contactedCount, qualifiedOnlyCount, convertedCount);
+
+  const catCounts = new Map<string, number>();
+  for (const l of leads) {
+    const c = String(l.lead_category || 'General');
+    catCounts.set(c, (catCounts.get(c) ?? 0) + 1);
+  }
+  const topCats = Array.from(catCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -561,7 +330,7 @@ export const LeadCenterView: React.FC<{
         <button
           type="button"
           onClick={handleExportCsv}
-          className="btn-secondary inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+          className="btn-secondary inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer"
         >
           <Download className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
           <span>Export CSV</span>
@@ -572,7 +341,6 @@ export const LeadCenterView: React.FC<{
         const qualifiedCount = leads.filter(
           (l) => l.status === 'QUALIFIED' || l.status === 'CONVERTED' || l.priority === 'HIGH'
         ).length;
-        const convertedCount = leads.filter((l) => l.status === 'CONVERTED').length;
         const avgScore =
           leads.length > 0
             ? Math.round(leads.reduce((sum, l) => sum + Number(l.lead_score ?? 50), 0) / leads.length)
@@ -586,9 +354,9 @@ export const LeadCenterView: React.FC<{
           .sort((a, b) => a[0].localeCompare(b[0]))
           .map(([label, value]) => ({ label, value }));
         const stageBars: KpiSeriesPoint[] = [
-          { label: 'NEW', value: leads.filter((l) => l.status === 'NEW').length },
-          { label: 'CONTACTED', value: leads.filter((l) => l.status === 'CONTACTED').length },
-          { label: 'QUALIFIED', value: leads.filter((l) => l.status === 'QUALIFIED').length },
+          { label: 'NEW', value: newCount },
+          { label: 'CONTACTED', value: contactedCount },
+          { label: 'QUALIFIED', value: qualifiedOnlyCount },
           { label: 'CONVERTED', value: convertedCount },
         ];
         const leadBars = dateSeries.length >= 2 ? dateSeries : stageBars;
@@ -632,6 +400,67 @@ export const LeadCenterView: React.FC<{
           </div>
         );
       })()}
+
+      {/* Lead Pipeline Funnel & Category Breakdown */}
+      {leads.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-7 surface-card rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                <TrendingUp className="w-4 h-4 text-[var(--accent-cyan)]" />
+                <span>Conversion Pipeline Funnel</span>
+              </span>
+              <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                {leads.length} active records
+              </span>
+            </div>
+            <div className="space-y-2.5">
+              {[
+                { label: 'NEW', count: newCount, color: 'var(--text-muted)' },
+                { label: 'CONTACTED', count: contactedCount, color: 'var(--accent-cyan)' },
+                { label: 'QUALIFIED', count: qualifiedOnlyCount, color: 'var(--status-info-text)' },
+                { label: 'CONVERTED', count: convertedCount, color: 'var(--accent-teal)' },
+              ].map((st) => (
+                <div key={st.label} className="flex items-center gap-3 text-xs">
+                  <span className="font-mono text-[11px] text-[var(--text-secondary)] w-24 shrink-0">{st.label}</span>
+                  <div className="flex-1 h-2.5 rounded-sm bg-[var(--bg-inset)] overflow-hidden">
+                    <div
+                      className="h-full rounded-sm transition-all duration-300"
+                      style={{
+                        width: st.count > 0 ? `${Math.max(6, Math.round((st.count / maxStage) * 100))}%` : '0%',
+                        backgroundColor: st.color,
+                      }}
+                    />
+                  </div>
+                  <span className="font-mono tabular-nums text-[var(--text-primary)] w-12 text-right">
+                    {st.count} ({Math.round((st.count / Math.max(1, leads.length)) * 100)}%)
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 surface-card rounded-2xl p-5 space-y-3">
+            <div className="text-xs font-semibold text-[var(--text-primary)]">Top Lead Intent Categories</div>
+            <div className="space-y-2.5">
+              {topCats.map(([catName, count]) => (
+                <div key={catName} className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-secondary)] truncate">{catName}</span>
+                    <span className="font-mono tabular-nums text-[var(--accent-cyan)] shrink-0">{count}</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-sm bg-[var(--bg-inset)] overflow-hidden">
+                    <div
+                      className="h-full rounded-sm bg-[var(--accent-cyan)]"
+                      style={{ width: `${Math.max(6, Math.round((count / Math.max(1, leads.length)) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       <form onSubmit={handleCreateLead} className="surface-card rounded-2xl p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
         <div className="md:col-span-3">
@@ -725,7 +554,7 @@ export const LeadCenterView: React.FC<{
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {leads.map((l) => {
-                const score = Number(l.lead_score ?? 50);
+                const score = Math.max(0, Math.min(100, Number(l.lead_score ?? 50)));
                 const attempts = Number(l.contact_attempts ?? 0);
                 return (
                   <tr key={l.id} className="hover:bg-[var(--bg-hover)]/40 align-top transition-colors">
@@ -747,9 +576,25 @@ export const LeadCenterView: React.FC<{
                         {l.attributed_campaign_name ? ` · Campaign: ${l.attributed_campaign_name}` : ''}
                       </div>
                     </td>
-                    <td className="py-3.5 px-4 space-y-1">
-                      <div className="font-mono font-semibold text-[var(--accent-cyan)] tabular-nums">{score}/100</div>
-                      <div className="font-mono uppercase text-[11px] text-[var(--text-secondary)]">{l.priority}</div>
+                    <td className="py-3.5 px-4 space-y-1.5 min-w-[130px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-[var(--accent-cyan)] tabular-nums">{score}/100</span>
+                        <span className="font-mono uppercase text-[10px] text-[var(--text-secondary)]">{l.priority}</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-sm bg-[var(--bg-inset)] overflow-hidden">
+                        <div
+                          className="h-full rounded-sm"
+                          style={{
+                            width: `${Math.max(5, score)}%`,
+                            backgroundColor:
+                              score >= 75
+                                ? 'var(--accent-teal)'
+                                : score >= 50
+                                  ? 'var(--accent-cyan)'
+                                  : 'var(--status-warning)',
+                          }}
+                        />
+                      </div>
                       <div className="text-[11px] text-[var(--text-muted)] tabular-nums">{attempts} attempt(s)</div>
                     </td>
                     <td className="py-3.5 px-4">
@@ -788,7 +633,7 @@ export const LeadCenterView: React.FC<{
                       <button
                         type="button"
                         onClick={() => handleLogContactAttempt(l.id)}
-                        className="btn-accent-subtle inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] cursor-pointer"
+                        className="btn-accent-subtle inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] whitespace-nowrap cursor-pointer"
                       >
                         <PhoneCall className="w-3 h-3" />
                         <span>Log Follow-up Attempt</span>

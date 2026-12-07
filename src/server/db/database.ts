@@ -1411,6 +1411,199 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_activity_unread ON activity_events(workspace_id, read_at);
     `,
   },
+  {
+    version: 30,
+    name: 'unified_content_custom_posts_and_multipage',
+    sql: `
+      ALTER TABLE generated_content ADD COLUMN content_origin TEXT NOT NULL DEFAULT 'ai_generated';
+      ALTER TABLE generated_content ADD COLUMN post_format TEXT NOT NULL DEFAULT 'photo';
+      ALTER TABLE generated_content ADD COLUMN link_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE generated_content ADD COLUMN schedule_timezone TEXT NOT NULL DEFAULT 'UTC';
+      ALTER TABLE generated_content ADD COLUMN is_paused INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE generated_content ADD COLUMN last_autosaved_at TEXT;
+      ALTER TABLE generated_content ADD COLUMN edit_notes TEXT NOT NULL DEFAULT '';
+      ALTER TABLE generated_content ADD COLUMN published_permalink_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE generated_content ADD COLUMN target_page_ids_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE generated_content ADD COLUMN page_overrides_json TEXT NOT NULL DEFAULT '{}';
+
+      ALTER TABLE generated_media ADD COLUMN media_type TEXT NOT NULL DEFAULT 'image';
+      ALTER TABLE generated_media ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'image/jpeg';
+      ALTER TABLE generated_media ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE generated_media ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE generated_media ADD COLUMN original_filename TEXT NOT NULL DEFAULT '';
+
+      ALTER TABLE background_jobs ADD COLUMN is_paused INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE content_approvals ADD COLUMN action_type TEXT NOT NULL DEFAULT '';
+
+      CREATE TABLE IF NOT EXISTS content_page_targets (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        content_id TEXT NOT NULL REFERENCES generated_content(id) ON DELETE CASCADE,
+        page_id TEXT NOT NULL REFERENCES facebook_pages(id) ON DELETE CASCADE,
+        custom_headline TEXT,
+        custom_body_text TEXT,
+        custom_hashtags_json TEXT,
+        custom_call_to_action TEXT,
+        custom_link_url TEXT,
+        status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SCHEDULED','PUBLISHING','PUBLISHED','FAILED','CANCELLED')),
+        meta_post_id TEXT,
+        permalink_url TEXT,
+        error_message TEXT,
+        published_at TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(content_id, page_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_content_ws_origin_status ON generated_content(workspace_id, content_origin, lifecycle_status);
+      CREATE INDEX IF NOT EXISTS idx_media_content_sort ON generated_media(content_id, is_selected, sort_order);
+      CREATE INDEX IF NOT EXISTS idx_page_targets_content ON content_page_targets(content_id, page_id);
+      CREATE INDEX IF NOT EXISTS idx_page_targets_ws_status ON content_page_targets(workspace_id, status);
+    `,
+  },
+  {
+    version: 31,
+    name: 'hybrid_customer_engagement_center',
+    sql: `
+      -- Conversation-level ownership, handling mode, human takeover, unread count, and post context
+      ALTER TABLE conversations ADD COLUMN channel_type TEXT NOT NULL DEFAULT 'COMMENT';
+      ALTER TABLE conversations ADD COLUMN handling_mode TEXT NOT NULL DEFAULT 'INHERIT';
+      ALTER TABLE conversations ADD COLUMN ownership_state TEXT NOT NULL DEFAULT 'AI_MANAGED';
+      ALTER TABLE conversations ADD COLUMN ai_paused INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE conversations ADD COLUMN human_takeover_at TEXT;
+      ALTER TABLE conversations ADD COLUMN human_owner_user_id TEXT;
+      ALTER TABLE conversations ADD COLUMN ai_resumed_at TEXT;
+      ALTER TABLE conversations ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE conversations ADD COLUMN last_read_at TEXT;
+      ALTER TABLE conversations ADD COLUMN participant_avatar_url TEXT;
+      ALTER TABLE conversations ADD COLUMN related_post_meta_id TEXT;
+      ALTER TABLE conversations ADD COLUMN related_post_message TEXT NOT NULL DEFAULT '';
+      ALTER TABLE conversations ADD COLUMN related_post_picture_url TEXT;
+      ALTER TABLE conversations ADD COLUMN related_post_permalink_url TEXT;
+      ALTER TABLE conversations ADD COLUMN last_ai_summary TEXT NOT NULL DEFAULT '';
+      ALTER TABLE conversations ADD COLUMN last_ownership_change_at TEXT;
+      ALTER TABLE conversations ADD COLUMN last_ownership_change_reason TEXT NOT NULL DEFAULT '';
+
+      -- Enrich comments/incoming messages with permalinks, post context, moderation flags, and local handling
+      ALTER TABLE comments ADD COLUMN permalink_url TEXT;
+      ALTER TABLE comments ADD COLUMN post_meta_id TEXT;
+      ALTER TABLE comments ADD COLUMN post_message TEXT NOT NULL DEFAULT '';
+      ALTER TABLE comments ADD COLUMN post_picture_url TEXT;
+      ALTER TABLE comments ADD COLUMN post_permalink_url TEXT;
+      ALTER TABLE comments ADD COLUMN author_avatar_url TEXT;
+      ALTER TABLE comments ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE comments ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE comments ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE comments ADD COLUMN handled_locally INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE comments ADD COLUMN handled_by_user_id TEXT;
+      ALTER TABLE comments ADD COLUMN handled_at TEXT;
+      ALTER TABLE comments ADD COLUMN ai_suggested_reply TEXT NOT NULL DEFAULT '';
+      ALTER TABLE comments ADD COLUMN is_from_page INTEGER NOT NULL DEFAULT 0;
+
+      -- Unified chronological outbound message ledger supporting multi-turn manual & AI replies, attachments, and Meta delivery tracking
+      CREATE TABLE IF NOT EXISTS engagement_messages (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        page_id TEXT NOT NULL REFERENCES facebook_pages(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        comment_id TEXT REFERENCES comments(id) ON DELETE SET NULL,
+        channel TEXT NOT NULL DEFAULT 'COMMENT' CHECK (channel IN ('COMMENT', 'MESSENGER')),
+        sender_type TEXT NOT NULL DEFAULT 'HUMAN' CHECK (sender_type IN ('HUMAN', 'AI', 'EXTERNAL_PAGE')),
+        sender_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        sender_name TEXT NOT NULL DEFAULT 'Page Operator',
+        message_text TEXT NOT NULL DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        was_ai_generated INTEGER NOT NULL DEFAULT 0,
+        was_human_edited INTEGER NOT NULL DEFAULT 0,
+        was_human_approved INTEGER NOT NULL DEFAULT 0,
+        ai_automation_active INTEGER NOT NULL DEFAULT 0,
+        delivery_status TEXT NOT NULL DEFAULT 'SENT' CHECK (delivery_status IN ('DRAFT', 'SENDING', 'SENT', 'DELIVERED', 'READ', 'FAILED')),
+        meta_message_id TEXT,
+        meta_permalink_url TEXT,
+        error_message TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        idempotency_key TEXT UNIQUE,
+        delivered_at TEXT,
+        read_at TEXT,
+        sent_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      -- Conversation ownership & takeover audit trail
+      CREATE TABLE IF NOT EXISTS conversation_ownership_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        page_id TEXT NOT NULL REFERENCES facebook_pages(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN ('HUMAN_TAKEOVER', 'PAUSE_AI', 'RESUME_AI', 'MODE_CHANGE', 'ESCALATED', 'RESOLVED', 'REOPENED')),
+        previous_ownership_state TEXT,
+        new_ownership_state TEXT,
+        previous_handling_mode TEXT,
+        new_handling_mode TEXT,
+        reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      -- Extended engagement notification toggles
+      ALTER TABLE notification_preferences ADD COLUMN notify_new_comment INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE notification_preferences ADD COLUMN notify_new_messenger INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE notification_preferences ADD COLUMN notify_human_handoff INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE notification_preferences ADD COLUMN notify_reply_failure INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE notification_preferences ADD COLUMN notify_webhook_error INTEGER NOT NULL DEFAULT 1;
+
+      -- Backfill existing DM conversation channels and ownership states cleanly
+      UPDATE conversations
+      SET channel_type = 'MESSENGER'
+      WHERE meta_thread_id LIKE 'dm_%'
+         OR EXISTS (SELECT 1 FROM comments cm WHERE cm.conversation_id = conversations.id AND cm.channel = 'DM');
+
+      UPDATE conversations
+      SET ownership_state = CASE
+        WHEN status = 'RESOLVED' THEN 'RESOLVED'
+        WHEN status = 'ESCALATED' THEN 'PENDING_HUMAN_REVIEW'
+        WHEN status = 'PAUSED' THEN 'PAUSED'
+        ELSE 'AI_MANAGED'
+      END;
+
+      -- Backfill historical ai_replies into engagement_messages so existing threads render uniformly
+      INSERT OR IGNORE INTO engagement_messages (
+        id, workspace_id, page_id, conversation_id, comment_id, channel,
+        sender_type, sender_name, message_text,
+        was_ai_generated, was_human_edited, was_human_approved, ai_automation_active,
+        delivery_status, meta_message_id, error_message, idempotency_key, sent_at, created_at, updated_at
+      )
+      SELECT
+        'ems_' || ar.id,
+        ar.workspace_id,
+        ar.page_id,
+        ar.conversation_id,
+        ar.comment_id,
+        CASE WHEN COALESCE(cm.channel, 'COMMENT') = 'DM' THEN 'MESSENGER' ELSE 'COMMENT' END,
+        CASE WHEN ar.reply_mode = 'AUTONOMOUS' THEN 'AI' ELSE 'HUMAN' END,
+        CASE WHEN ar.reply_mode = 'AUTONOMOUS' THEN 'AI Autopilot' ELSE 'Page Operator' END,
+        ar.reply_text,
+        CASE WHEN ar.reply_mode = 'AUTONOMOUS' THEN 1 ELSE 0 END,
+        0,
+        CASE WHEN ar.reply_mode = 'MANUAL_APPROVED' THEN 1 ELSE 0 END,
+        CASE WHEN ar.reply_mode = 'AUTONOMOUS' THEN 1 ELSE 0 END,
+        CASE WHEN ar.status = 'SENT' THEN 'SENT' ELSE 'FAILED' END,
+        ar.meta_reply_id,
+        ar.error_message,
+        'backfill_' || ar.id,
+        ar.sent_at,
+        ar.sent_at,
+        ar.sent_at
+      FROM ai_replies ar
+      LEFT JOIN comments cm ON cm.id = ar.comment_id;
+
+      CREATE INDEX IF NOT EXISTS idx_conv_ws_page_owner_last ON conversations(workspace_id, page_id, ownership_state, last_message_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_ws_channel ON conversations(workspace_id, channel_type, last_message_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_eng_msg_conv_created ON engagement_messages(conversation_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_eng_msg_meta_id ON engagement_messages(meta_message_id);
+      CREATE INDEX IF NOT EXISTS idx_own_ev_conv ON conversation_ownership_events(conversation_id, created_at DESC);
+    `,
+  },
 ];
 
 function runMigrations(db: DatabaseSync): void {

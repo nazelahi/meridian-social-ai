@@ -13,10 +13,21 @@ import {
   BookOpen,
   Search,
   Sparkles,
+  PenTool,
+  Calendar,
 } from 'lucide-react';
 import { ApiClient } from '../api.ts';
 import { EngagementChart } from '../components/EngagementChart.tsx';
 import { KpiCard } from '../components/KpiCard.tsx';
+import {
+  ActionCenterVisualGrid,
+  ContentCalendarTimeline,
+  DailyActivityChart,
+  PipelineFlowVisual,
+  PortfolioComparisonVisual,
+  PortfolioHealthGauge,
+  TopPostsVisualList,
+} from '../components/DashboardVisuals.tsx';
 import { computeSeriesChangePct, KpiSeriesPoint } from '../utils/kpiMetrics.ts';
 import { useAutoRefresh } from '../useAutoRefresh.ts';
 import { KnowledgeCategory, NavSection } from '../../shared/types.ts';
@@ -47,22 +58,14 @@ export interface PageSummary {
   posting_frequency_per_day?: number;
 }
 
-const sparklinePoints = (series: KpiSeriesPoint[], w = 56, h = 20): string => {
-  const values = series.map((p) => Number(p.value) || 0);
-  const max = Math.max(...values, 1);
-  const min = Math.min(...values, 0);
-  const range = Math.max(max - min, 1);
-  return values
-    .map((v, i) => `${((i / Math.max(values.length - 1, 1)) * w).toFixed(1)},${(h - 2 - ((v - min) / range) * (h - 4)).toFixed(1)}`)
-    .join(' ');
-};
-
 export const DashboardView: React.FC<{
   api: ApiClient;
   pages: PageSummary[];
+  selectedPageId?: string;
   onNavigate: (tab: NavSection) => void;
+  onOpenStudio?: (opts: { mode?: 'ai' | 'custom' | 'scheduled'; contentId?: string }) => void;
   onRefreshPages: () => Promise<void>;
-}> = ({ api, pages, onNavigate, onRefreshPages }) => {
+}> = ({ api, pages, selectedPageId = 'all', onNavigate, onOpenStudio }) => {
   const [data, setData] = useState<{
     kpis: Record<string, number>;
     kpiTrends?: {
@@ -77,13 +80,20 @@ export const DashboardView: React.FC<{
     escalatedConversations: Array<Record<string, any>>;
     topPosts?: Array<Record<string, any>>;
     upcomingSchedule?: Array<Record<string, any>>;
+    publishingActivity?: {
+      customPostsCount: number;
+      aiPostsCount: number;
+      draftsCount: number;
+      scheduledCount: number;
+      failedCount: number;
+      recentPosts: Array<Record<string, any>>;
+    };
     actionItems?: { pendingComments: number; newLeads: number; failedJobsToday: number; expiringTokens: number };
     insights?: Array<{ type: string; text: string; severity: 'info' | 'warning' | 'critical' }>;
     generatedAt?: string;
   } | null>(null);
   const [portfolio, setPortfolio] = useState<Array<Record<string, any>>>([]);
   const [loading, setLoading] = useState(true);
-  const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
@@ -112,34 +122,48 @@ export const DashboardView: React.FC<{
   if (loading) {
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3.5">
-          {Array.from({ length: 10 }).map((_, i) => (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {Array.from({ length: 4 }).map((_, i) => (
             <KpiCard key={i} title="" value={0} loading />
           ))}
         </div>
-        <div className="h-64 rounded-xl bg-[var(--bg-card)] border border-[var(--border-default)] animate-pulse" />
+        <div className="h-72 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-default)] animate-pulse" />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 h-64 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-default)] animate-pulse" />
+          <div className="lg:col-span-5 h-64 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-default)] animate-pulse" />
+        </div>
       </div>
     );
   }
 
   const k = data?.kpis ?? {};
   const trends = data?.kpiTrends ?? {};
+  const reachSeries: KpiSeriesPoint[] = (data?.engagementSeries ?? []).map((d) => ({
+    label: d.date,
+    value: Number(d.reach || 0),
+  }));
   const engSeries: KpiSeriesPoint[] = (data?.engagementSeries ?? []).map((d) => ({
     label: d.date,
     value: Number(d.engagement || 0),
   }));
+
+  const scopedPages =
+    selectedPageId !== 'all' ? pages.filter((p) => p.id === selectedPageId) : pages;
   const activePagesList = pages.filter((p) => !p.emergency_paused && p.connection_status !== 'DISCONNECTED');
   const dailyPostTarget = activePagesList.reduce(
     (sum, p) => sum + Number(p.posting_frequency_per_day ?? 1),
     0
   );
-  const weeklyPostTarget = dailyPostTarget * 7;
-  const totalPipeline = (k.awaitingApproval ?? 0) + (k.scheduledPosts ?? 0) + (k.postsPublishedToday ?? 0);
-  const totalPublishAttempts = k.totalPublishAttempts ?? 0;
-  const totalLeadsCount = k.totalLeads ?? 0;
-  const hasLeadsHistory = (trends.leadsDaily?.length ?? 0) >= 2;
-  const hasPublishedHistory = (trends.publishedDaily?.length ?? 0) >= 2;
 
+  const overallReach = Number(k.overallReach ?? 0);
+  const overallEng = Number(k.overallEngagement ?? 0);
+  const engRatePct = overallReach > 0 ? Number(((overallEng / overallReach) * 100).toFixed(2)) : 0;
+  const publishTargetPct =
+    dailyPostTarget > 0
+      ? Math.min(100, Math.round(((k.postsPublishedToday ?? 0) / dailyPostTarget) * 100))
+      : (k.postsPublishedToday ?? 0) > 0
+        ? 100
+        : 0;
 
   const attentionItems: Array<{ label: string; count: number; target: NavSection; severity: 'critical' | 'warning' | 'info' }> = (
     [
@@ -151,42 +175,51 @@ export const DashboardView: React.FC<{
   ).filter((i) => i.count > 0);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold text-[var(--text-primary)]">Executive Command</h1>
           <p className="text-sm text-[var(--text-muted)] mt-0.5">
-            Real-time operational metrics across all authorized Facebook Pages.
+            Visual telemetry, pipeline flow, and live AI operations across your connected Pages.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate('studio')}
-            className="btn-primary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+            onClick={() => (onOpenStudio ? onOpenStudio({ mode: 'custom' }) : onNavigate('studio'))}
+            className="btn-teal inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>New Post</span>
+            <PenTool className="w-3.5 h-3.5" />
+            <span>Create Custom Post</span>
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('research')}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+            onClick={() => (onOpenStudio ? onOpenStudio({ mode: 'ai' }) : onNavigate('studio'))}
+            className="btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Search className="w-3.5 h-3.5" />
-            <span>Research</span>
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Generate AI Post</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('calendar')}
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Calendar className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
+            <span>Open Content Calendar</span>
           </button>
           <button
             type="button"
             onClick={() => onNavigate('queue')}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
           >
-            <span>Review Queue</span>
+            <span>Queue</span>
           </button>
           <button
             type="button"
             onClick={load}
-            className="btn-secondary inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer"
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
           >
             <RefreshCw className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
             <span>Refresh</span>
@@ -204,15 +237,23 @@ export const DashboardView: React.FC<{
         <button
           type="button"
           onClick={() => onNavigate(attentionItems[0].target)}
-          className={`w-full text-left px-4 py-3 rounded-xl border text-sm flex flex-wrap items-center gap-x-4 gap-y-1 cursor-pointer transition-colors ${
+          className={`w-full text-left px-4 py-3 rounded-xl border text-xs sm:text-sm flex flex-wrap items-center justify-between gap-2 cursor-pointer transition-colors ${
             attentionItems.some((i) => i.severity === 'critical')
               ? 'banner-error border-[var(--status-error-border)]'
               : 'banner-warning border-[var(--status-warning-border)]'
           }`}
         >
-          <span className="font-semibold">⚠ {attentionItems.reduce((s, i) => s + i.count, 0)} items need attention</span>
-          <span className="text-[var(--text-secondary)]">
-            {attentionItems.map((i) => `${i.count} ${i.label}`).join(' · ')} — click to review
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {attentionItems.reduce((s, i) => s + i.count, 0)} items need attention
+            </span>
+            <span className="text-[var(--text-secondary)]">
+              {attentionItems.map((i) => `${i.count} ${i.label}`).join(' · ')}
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1 font-medium underline underline-offset-2 shrink-0">
+            Review <ArrowUpRight className="w-3.5 h-3.5" />
           </span>
         </button>
       )}
@@ -222,14 +263,14 @@ export const DashboardView: React.FC<{
           <div>
             <h2 className="text-base font-semibold text-[var(--text-primary)]">No Facebook Pages Connected Yet</h2>
             <p className="text-sm text-[var(--text-secondary)] mt-1">
-              Connect live Facebook Pages via official Meta OAuth in Integration Center to begin research, content generation, and publishing.
+              Connect live Facebook Pages via official Meta OAuth in Integration Center to populate charts, research, and publishing pipelines.
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
               onClick={() => onNavigate('integrations')}
-              className="btn-primary px-4 py-2 rounded-lg text-xs cursor-pointer"
+              className="btn-primary px-4 py-2 rounded-lg text-xs cursor-pointer whitespace-nowrap"
             >
               Connect Meta OAuth
             </button>
@@ -237,156 +278,71 @@ export const DashboardView: React.FC<{
         </div>
       )}
 
-      {/* Essential stats strip — compact cards with sparklines + progress */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        {[
-          {
-            label: 'Published Today',
+      {/* Row 1: 4 Graphical KPI Telemetry Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 items-stretch">
+        <KpiCard
+          title="Total Reach"
+          value={overallReach}
+          visualization={reachSeries.length >= 2 ? 'sparkline' : 'none'}
+          series={reachSeries}
+          changePct={computeSeriesChangePct(reachSeries)}
+          comparisonLabel={reachSeries.length >= 2 ? `${reachSeries.length}d reach trend` : 'Sync Insights'}
+          chartColor="cyan"
+          onClick={() => onNavigate('analytics')}
+        />
+        <KpiCard
+          title="Overall Engagement"
+          value={overallEng}
+          visualization={engSeries.length >= 2 ? 'sparkline' : 'none'}
+          series={engSeries}
+          changePct={computeSeriesChangePct(engSeries)}
+          comparisonLabel={engRatePct > 0 ? `${engRatePct}% avg eng. rate` : 'All interactions'}
+          chartColor="teal"
+          onClick={() => onNavigate('analytics')}
+        />
+        <KpiCard
+          title="Published Today"
+          value={k.postsPublishedToday ?? 0}
+          unit={dailyPostTarget > 0 ? `/ ${dailyPostTarget} goal` : undefined}
+          visualization="ring"
+          progress={{
             value: k.postsPublishedToday ?? 0,
-            target: 'queue' as NavSection,
-            series: trends.publishedDaily,
-            progress: dailyPostTarget > 0 ? { value: k.postsPublishedToday ?? 0, max: dailyPostTarget, label: `${k.postsPublishedToday ?? 0}/${dailyPostTarget} goal` } : null,
-          },
-          {
-            label: 'Awaiting Approval',
-            value: k.awaitingApproval ?? 0,
-            target: 'queue' as NavSection,
-            series: undefined,
-            warn: (k.awaitingApproval ?? 0) > 0,
-            progress: totalPipeline > 0 ? { value: k.awaitingApproval ?? 0, max: totalPipeline, label: 'pipeline share' } : null,
-          },
-          {
-            label: 'Scheduled',
-            value: k.scheduledPosts ?? 0,
-            target: 'calendar' as NavSection,
-            series: undefined,
-            progress: weeklyPostTarget > 0 ? { value: k.scheduledPosts ?? 0, max: weeklyPostTarget, label: '7d coverage' } : null,
-          },
-          {
-            label: 'Engagement',
-            value: Number(k.overallEngagement ?? 0).toLocaleString(),
-            target: 'analytics' as NavSection,
-            series: engSeries,
-            progress: null,
-          },
-        ].map((s) => (
-          <button
-            key={s.label}
-            type="button"
-            onClick={() => onNavigate(s.target)}
-            className="surface-card rounded-xl px-4 py-3 text-left cursor-pointer hover:border-[var(--accent-cyan)]/40 transition-colors"
-          >
-            <div className="flex items-center justify-between">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">{s.label}</div>
-              {s.series && s.series.length >= 2 && (
-                <svg width="56" height="20" className="shrink-0 opacity-80">
-                  <polyline
-                    fill="none"
-                    stroke="var(--accent-cyan)"
-                    strokeWidth="1.5"
-                    points={sparklinePoints(s.series)}
-                  />
-                </svg>
-              )}
-            </div>
-            <div className={`text-xl font-semibold tabular-nums mt-1 ${(s as any).warn ? 'text-[var(--status-warning-text)]' : 'text-[var(--text-primary)]'}`}>
-              {s.value}
-            </div>
-            {s.progress && (
-              <div className="mt-2">
-                <div className="h-1 rounded-full bg-[var(--bg-inset)] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[var(--accent-cyan)] transition-all"
-                    style={{ width: `${Math.min(100, (s.progress.value / Math.max(s.progress.max, 1)) * 100)}%` }}
-                  />
-                </div>
-                <div className="text-[10px] text-[var(--text-muted)] mt-1 tabular-nums">{s.progress.label}</div>
-              </div>
-            )}
-          </button>
-        ))}
+            max: dailyPostTarget > 0 ? dailyPostTarget : 1,
+            label: `${publishTargetPct}%`,
+          }}
+          tone={(k.awaitingApproval ?? 0) > 0 ? 'warning' : 'success'}
+          chartColor={(k.awaitingApproval ?? 0) > 0 ? 'warning' : 'teal'}
+          comparisonLabel={`${k.scheduledPosts ?? 0} scheduled · ${k.awaitingApproval ?? 0} review`}
+          onClick={() => onNavigate('queue')}
+        />
+        <KpiCard
+          title="Leads & AI Replies"
+          value={k.totalLeads ?? 0}
+          unit="leads"
+          visualization={
+            (trends.leadsDaily?.length ?? 0) >= 2 || (trends.aiRepliesDaily?.length ?? 0) >= 2 ? 'bar' : 'none'
+          }
+          series={(trends.leadsDaily?.length ?? 0) >= 2 ? trends.leadsDaily : trends.aiRepliesDaily}
+          changePct={computeSeriesChangePct(trends.leadsDaily)}
+          comparisonLabel={`${k.newLeads ?? 0} new · ${k.aiReplies ?? 0} AI replies`}
+          chartColor="cyan"
+          onClick={() => onNavigate('leads')}
+        />
       </div>
 
-      {/* AI Marketing Director + Action Center */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-7 surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between mb-3">
-            <div>
-              <h3 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-[var(--accent-cyan)]" />
-                AI Marketing Director
-              </h3>
-              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                Insights from live workspace data{data?.generatedAt ? ` · updated ${new Date(data.generatedAt).toLocaleTimeString()}` : ''}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('director')}
-              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
-            >
-              Open Director
-            </button>
-          </div>
-          {(data?.insights ?? []).length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)] py-4">No insights yet — connect a Page and generate content to see recommendations.</p>
-          ) : (
-            <ul className="space-y-2">
-              {(data?.insights ?? []).map((ins, i) => (
-                <li key={i} className="flex items-start gap-2.5 text-xs">
-                  <span className={`mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${
-                    ins.severity === 'critical' ? 'bg-[var(--status-error)]' : ins.severity === 'warning' ? 'bg-[var(--status-warning)]' : 'bg-[var(--accent-cyan)]'
-                  }`} />
-                  <span className="text-[var(--text-secondary)] leading-relaxed">{ins.text}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div className="lg:col-span-5 surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Action Center</h3>
-            <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-              {attentionItems.reduce((s, i) => s + i.count, 0)} open
-            </span>
-          </div>
-          <div className="space-y-1.5">
-            {[
-              { label: 'Posts awaiting approval', count: data?.actionItems ? k.awaitingApproval ?? 0 : 0, target: 'queue' as NavSection },
-              { label: 'Comments awaiting reply', count: data?.actionItems?.pendingComments ?? 0, target: 'inbox' as NavSection },
-              { label: 'Escalated conversations', count: data?.escalatedConversations?.length ?? 0, target: 'inbox' as NavSection },
-              { label: 'New leads', count: data?.actionItems?.newLeads ?? 0, target: 'leads' as NavSection },
-              { label: 'Failed jobs today', count: data?.actionItems?.failedJobsToday ?? 0, target: 'automation' as NavSection },
-              { label: 'Expiring tokens (7d)', count: data?.actionItems?.expiringTokens ?? 0, target: 'integrations' as NavSection },
-            ].map((item) => (
-              <button
-                key={item.label}
-                type="button"
-                onClick={() => onNavigate(item.target)}
-                className="w-full flex items-center justify-between px-3 py-2 rounded-lg hover:bg-[var(--bg-hover)]/60 transition-colors text-left cursor-pointer"
-              >
-                <span className="text-xs text-[var(--text-secondary)]">{item.label}</span>
-                <span className={`text-xs font-semibold tabular-nums ${item.count > 0 ? 'text-[var(--status-warning-text)]' : 'text-[var(--text-muted)]'}`}>
-                  {item.count}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Performance Overview */}
+      {/* Row 2: Interactive Multi-Series Performance Chart */}
       <div className="surface-card rounded-2xl p-6">
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
             <h2 className="text-base font-semibold text-[var(--text-primary)]">Performance Overview</h2>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5">Reach, impressions and engagement — last 14 days</p>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Reach, impressions, engagement, and link clicks — last 14 days
+            </p>
           </div>
           <button
             type="button"
             onClick={() => onNavigate('analytics')}
-            className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
+            className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer whitespace-nowrap shrink-0"
           >
             Full Analytics
           </button>
@@ -394,129 +350,179 @@ export const DashboardView: React.FC<{
         <EngagementChart data={data?.engagementSeries ?? []} />
       </div>
 
-      {/* Content Calendar Preview + Top Performing Content */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-5 surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Content Calendar Preview</h3>
-            <button
-              type="button"
-              onClick={() => onNavigate('calendar')}
-              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
-            >
-              Full Calendar
-            </button>
-          </div>
-          {(data?.upcomingSchedule ?? []).length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)] py-4">No upcoming scheduled posts in the next 7 days.</p>
-          ) : (
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {(data?.upcomingSchedule ?? []).map((s) => (
-                <div key={s.id} className="py-2.5">
-                  <div className="text-xs font-medium text-[var(--text-primary)] line-clamp-1">{s.headline || 'Untitled post'}</div>
-                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                    {s.page_name} · {new Date(s.scheduled_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
-                    {s.requires_approval ? ' · needs approval' : ''}
-                  </div>
-                </div>
-              ))}
+      {/* Row 3: Content Pipeline + 14-Day Activity Pulse (7 cols) | Portfolio Health & AI Director (5 cols) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div className="lg:col-span-7 surface-card rounded-2xl p-6 flex flex-col justify-between gap-5">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">Pipeline &amp; Activity Telemetry</h2>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                End-to-end content flow and 14-day output velocity
+              </p>
             </div>
-          )}
-        </div>
-
-        <div className="lg:col-span-7 surface-card rounded-2xl p-5">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">Top Performing Content</h3>
             <button
               type="button"
               onClick={() => onNavigate('studio')}
-              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer"
+              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer whitespace-nowrap shrink-0"
             >
-              Content Studio
+              Open Studio
             </button>
           </div>
-          {(data?.topPosts ?? []).length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)] py-4">No published posts with performance data yet.</p>
-          ) : (
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {(data?.topPosts ?? []).map((p, i) => {
-                const engagement = Number(p.likes || 0) + Number(p.comments || 0) + Number(p.shares || 0);
-                const hasMetrics = engagement > 0;
-                return (
-                  <div key={p.id} className="py-2.5 flex items-start gap-3">
-                    <span className="text-xs font-bold text-[var(--text-muted)] tabular-nums w-4 pt-0.5">{i + 1}</span>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-xs font-medium text-[var(--text-primary)] line-clamp-1">{p.headline || 'Untitled post'}</div>
-                      <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                        {p.page_name} · {p.content_category || 'post'}
-                        {hasMetrics && (
-                          <span className="text-[var(--accent-teal)]"> · {engagement} engagements</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
 
-      {portfolio.length > 0 && (
-        <div className="surface-card rounded-2xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-[var(--border-default)] flex items-center justify-between gap-4">
+          <PipelineFlowVisual
+            trendingTopics={k.trendingTopics ?? 0}
+            awaitingApproval={k.awaitingApproval ?? 0}
+            scheduledPosts={k.scheduledPosts ?? 0}
+            publishedToday={k.postsPublishedToday ?? 0}
+            failures={k.publishingFailures ?? 0}
+            dailyTarget={dailyPostTarget}
+            onNavigate={onNavigate}
+          />
+
+          <DailyActivityChart trends={trends} />
+        </div>
+
+        <div className="lg:col-span-5 surface-card rounded-2xl p-6 flex flex-col justify-between gap-5">
+          <div className="flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-[var(--text-primary)]">Cross-Page Portfolio Performance</h2>
-              <p className="text-xs text-[var(--text-muted)]">Side-by-side comparison across all workspace Facebook Pages</p>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">Portfolio Health &amp; AI Director</h2>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                {data?.generatedAt ? `Updated ${new Date(data.generatedAt).toLocaleTimeString()}` : 'Live workspace diagnostics'}
+              </p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('director')}
-              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer whitespace-nowrap"
+              className="text-xs font-medium text-[var(--accent-cyan)] hover:text-[var(--accent-cyan-hover)] cursor-pointer whitespace-nowrap shrink-0"
             >
-              Ask AI Director to Compare
+              Open Director
             </button>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-[var(--text-muted)] border-b border-[var(--border-default)] bg-[var(--bg-inset)]">
-                <tr>
-                  <th className="py-3 px-6 font-medium">Page</th>
-                  <th className="py-3 px-4 font-medium">Followers</th>
-                  <th className="py-3 px-4 font-medium">Reach</th>
-                  <th className="py-3 px-4 font-medium">Engagement</th>
-                  <th className="py-3 px-4 font-medium">Eng. Rate</th>
-                  <th className="py-3 px-4 font-medium">Published</th>
-                  <th className="py-3 px-4 font-medium">Leads</th>
-                  <th className="py-3 px-6 font-medium">Unanswered</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)] tabular-nums">
-                {portfolio.map((row) => (
-                  <tr key={row.id} className="hover:bg-[var(--bg-hover)]/45 transition-colors">
-                    <td className="py-3 px-6 font-medium text-[var(--text-primary)]">
-                      {row.page_name} · <span className="text-[var(--text-muted)] font-normal">{row.category}</span>
-                    </td>
-                    <td className="py-3 px-4 text-[var(--text-secondary)]">{Number(row.followers_count || 0).toLocaleString()}</td>
-                    <td className="py-3 px-4 text-[var(--text-secondary)]">{Number(row.total_reach || 0).toLocaleString()}</td>
-                    <td className="py-3 px-4 text-[var(--accent-cyan)] font-medium">{Number(row.total_engagement || 0).toLocaleString()}</td>
-                    <td className="py-3 px-4 font-mono text-[var(--accent-teal-hover)]">{row.engagementRate}%</td>
-                    <td className="py-3 px-4 text-[var(--text-secondary)]">{row.published_posts}</td>
-                    <td className="py-3 px-4 text-[var(--text-secondary)]">{row.total_leads}</td>
-                    <td
-                      className={`py-3 px-6 font-mono ${
-                        row.unanswered_comments > 0 ? 'text-[var(--status-warning-text)]' : 'text-[var(--text-muted)]'
-                      }`}
-                    >
-                      {row.unanswered_comments}
-                    </td>
-                  </tr>
+
+          <PortfolioHealthGauge pages={scopedPages.length > 0 ? scopedPages : pages} onNavigate={onNavigate} />
+
+          <div className="pt-4 border-t border-[var(--border-subtle)] space-y-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--accent-cyan)] shrink-0" />
+              <span>Director Signals</span>
+            </div>
+            {(data?.insights ?? []).length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                No insights yet — connect a Page and generate content to see recommendations.
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {(data?.insights ?? []).slice(0, 4).map((ins, i) => (
+                  <li key={i} className="flex items-start gap-2 text-xs">
+                    {ins.severity === 'critical' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-[var(--status-error-text)] shrink-0 mt-0.5" />
+                    ) : ins.severity === 'warning' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-[var(--status-warning-text)] shrink-0 mt-0.5" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent-cyan)] shrink-0 mt-0.5" />
+                    )}
+                    <span className="text-[var(--text-secondary)] leading-relaxed">{ins.text}</span>
+                  </li>
                 ))}
-              </tbody>
-            </table>
+              </ul>
+            )}
           </div>
         </div>
+      </div>
+
+      {/* Row 4: Action Matrix (5 cols) | Content Calendar Timeline (7 cols) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div className="lg:col-span-5 flex [&>*]:w-full">
+          <ActionCenterVisualGrid
+            awaitingApproval={k.awaitingApproval ?? 0}
+            pendingComments={data?.actionItems?.pendingComments ?? 0}
+            escalatedCount={data?.escalatedConversations?.length ?? 0}
+            newLeads={data?.actionItems?.newLeads ?? 0}
+            failedJobsToday={data?.actionItems?.failedJobsToday ?? 0}
+            expiringTokens={data?.actionItems?.expiringTokens ?? 0}
+            onNavigate={onNavigate}
+          />
+        </div>
+
+        <div className="lg:col-span-7 flex [&>*]:w-full">
+          <ContentCalendarTimeline
+            upcomingSchedule={data?.upcomingSchedule ?? []}
+            onNavigate={onNavigate}
+          />
+        </div>
+      </div>
+
+      {/* Compact Publishing Activity Summary */}
+      {data?.publishingActivity && (
+        <div className="surface-card rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">Publishing Activity</h2>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Unified Custom &amp; AI content inventory across drafts, scheduled posts, and recent runs.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
+              <span className="text-[var(--accent-teal)]">
+                Custom: {data.publishingActivity.customPostsCount}
+              </span>
+              <span className="text-[var(--accent-cyan)]">
+                AI: {data.publishingActivity.aiPostsCount}
+              </span>
+              <span className="text-[var(--text-secondary)]">
+                Drafts: {data.publishingActivity.draftsCount}
+              </span>
+              <span className="text-[var(--text-primary)]">
+                Scheduled: {data.publishingActivity.scheduledCount}
+              </span>
+              {data.publishingActivity.failedCount > 0 && (
+                <span className="text-[var(--status-error-text)]">
+                  Failed: {data.publishingActivity.failedCount}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('queue')}
+                className="font-sans font-medium text-[var(--accent-cyan)] hover:underline cursor-pointer"
+              >
+                Open Library
+              </button>
+            </div>
+          </div>
+
+          {data.publishingActivity.recentPosts.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {data.publishingActivity.recentPosts.slice(0, 6).map((rp) => (
+                <button
+                  key={rp.id}
+                  type="button"
+                  onClick={() =>
+                    onOpenStudio ? onOpenStudio({ contentId: rp.id }) : onNavigate('queue')
+                  }
+                  className="surface-inset rounded-xl p-3 text-left hover:border-[var(--border-selected)] transition-colors cursor-pointer space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                    <span className={rp.content_origin === 'custom' ? 'text-[var(--accent-teal)]' : 'text-[var(--accent-cyan)]'}>
+                      {rp.content_origin === 'custom' ? 'Custom' : 'AI'} · {String(rp.post_format || 'text').replace(/_/g, ' ')}
+                    </span>
+                    <span className="text-[var(--text-muted)]">{rp.lifecycle_status}</span>
+                  </div>
+                  <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                    {rp.headline || '(Custom Post)'}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] truncate">{rp.page_name}</div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       )}
+
+      {/* Row 5: Top Performing Content (with Stacked Engagement Composition Bars) */}
+      <TopPostsVisualList topPosts={data?.topPosts ?? []} onNavigate={onNavigate} />
+
+      {/* Row 6: Cross-Page Portfolio Comparison Chart + Telemetry Table */}
+      <PortfolioComparisonVisual portfolio={portfolio} pages={pages} onNavigate={onNavigate} />
     </div>
   );
 };
@@ -578,6 +584,7 @@ export const PagesView: React.FC<{
     learnedPatterns: [],
     feedbackHistory: [],
   });
+  const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
 
   const activeId = selectedPageId !== 'all' ? selectedPageId : pages[0]?.id;
 
@@ -867,46 +874,89 @@ export const PagesView: React.FC<{
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {pages.map((pg) => {
           const isSelected = pg.id === activeId;
+          const isConfirming = confirmDisconnectId === pg.id;
+          const healthScore = Math.max(0, Math.min(100, Number(pg.health_score || 0)));
+          const portRow = pagePortfolio.find((r) => r.id === pg.id);
           return (
             <div
               key={pg.id}
               onClick={() => onSelectPage(pg.id)}
-              className={`rounded-2xl p-5 cursor-pointer transition-colors border ${
+              className={`rounded-2xl p-5 cursor-pointer transition-colors border flex flex-col justify-between gap-4 ${
                 isSelected
                   ? 'bg-[var(--bg-selected)] border-[var(--border-selected)] shadow-[var(--glow-active)]'
                   : 'surface-card hover:border-[var(--border-strong)]'
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  {pg.picture_url ? (
-                    <img
-                      src={pg.picture_url}
-                      alt={pg.page_name}
-                      referrerPolicy="no-referrer"
-                      className="w-10 h-10 rounded-xl object-cover border border-[var(--border-default)] shrink-0"
-                    />
-                  ) : null}
-                  <div className="min-w-0">
-                    <h3 className="text-base font-semibold text-[var(--text-primary)] truncate">{pg.page_name}</h3>
-                    <div className="text-xs text-[var(--text-muted)] mt-1">
-                      {pg.category} · Live Meta ·{' '}
-                      <span className="tabular-nums">{pg.followers_count.toLocaleString()} followers</span>
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {pg.picture_url ? (
+                      <img
+                        src={pg.picture_url}
+                        alt={pg.page_name}
+                        referrerPolicy="no-referrer"
+                        className="w-10 h-10 rounded-xl object-cover border border-[var(--border-default)] shrink-0"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-default)] flex items-center justify-center text-xs font-semibold font-mono text-[var(--accent-cyan)] shrink-0">
+                        {pg.page_name.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <h3 className="text-base font-semibold text-[var(--text-primary)] truncate">{pg.page_name}</h3>
+                      <div className="text-xs text-[var(--text-muted)] mt-0.5 truncate">
+                        {pg.category} ·{' '}
+                        <span className="tabular-nums font-mono">{pg.followers_count.toLocaleString()}</span> followers
+                      </div>
                     </div>
                   </div>
+                  <span
+                    className={`text-xs font-mono tabular-nums shrink-0 ${
+                      pg.emergency_paused ? 'text-[var(--status-warning-text)]' : 'text-[var(--status-success-text)]'
+                    }`}
+                  >
+                    {pg.emergency_paused ? 'PAUSED' : pg.connection_status}
+                  </span>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-[var(--accent-teal-hover)] shrink-0">Health {pg.health_score}%</span>
+
+                {/* Health & Output Micro Telemetry */}
+                <div className="surface-inset rounded-xl p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[var(--text-muted)]">Page Health</span>
+                    <span className="font-mono tabular-nums font-semibold text-[var(--accent-teal-hover)]">
+                      {healthScore}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                    <div
+                      className="h-full rounded-sm transition-all duration-300"
+                      style={{
+                        width: `${Math.max(4, healthScore)}%`,
+                        backgroundColor:
+                          healthScore >= 80
+                            ? 'var(--accent-teal)'
+                            : healthScore >= 50
+                              ? 'var(--status-warning)'
+                              : 'var(--status-error)',
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] pt-0.5 tabular-nums font-mono">
+                    <span>{Number(portRow?.published_posts || 0)} published</span>
+                    <span>{Number(portRow?.total_reach || 0).toLocaleString()} reach</span>
+                  </div>
+                </div>
               </div>
 
-              <div className="mt-4 pt-4 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className={pg.emergency_paused ? 'text-[var(--status-warning-text)]' : 'text-[var(--status-success-text)]'}>
-                  {pg.emergency_paused ? 'Paused' : pg.connection_status}
-                </span>
-                <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+              <div
+                className="pt-3 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => handleToggle(pg, 'autopilotEnabled', !(pg.autopilot_enabled ?? 0))}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer ${
                       pg.autopilot_enabled
                         ? 'btn-accent-subtle'
                         : 'btn-secondary text-[var(--text-muted)]'
@@ -917,7 +967,7 @@ export const PagesView: React.FC<{
                   <button
                     type="button"
                     onClick={() => handleToggle(pg, 'autoPublishEnabled', !pg.auto_publish_enabled)}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer ${
                       pg.auto_publish_enabled
                         ? 'btn-accent-subtle'
                         : 'btn-secondary text-[var(--text-muted)]'
@@ -925,32 +975,88 @@ export const PagesView: React.FC<{
                   >
                     Auto-Publish: {pg.auto_publish_enabled ? 'On' : 'Off'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleToggle(pg, 'emergencyPaused', !pg.emergency_paused)}
-                    title={pg.emergency_paused ? 'Resume Page' : 'Pause Page'}
-                    aria-label={pg.emergency_paused ? 'Resume Page' : 'Pause Page'}
-                    className="btn-secondary p-1.5 rounded cursor-pointer"
-                  >
-                    {pg.emergency_paused ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDisconnect(pg.id)}
-                    title="Disconnect Page"
-                    aria-label="Disconnect Page"
-                    className="btn-secondary p-1.5 rounded text-[var(--text-muted)] hover:text-[var(--status-error-text)] cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
                 </div>
+
+                {isConfirming ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDisconnectId(null);
+                        void handleDisconnect(pg.id);
+                      }}
+                      className="btn-danger px-2 py-1 rounded text-[11px] font-medium cursor-pointer"
+                    >
+                      Disconnect
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDisconnectId(null)}
+                      className="btn-secondary px-2 py-1 rounded text-[11px] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleToggle(pg, 'emergencyPaused', !pg.emergency_paused)}
+                      title={pg.emergency_paused ? 'Resume Page' : 'Pause Page'}
+                      aria-label={pg.emergency_paused ? 'Resume Page' : 'Pause Page'}
+                      className="btn-secondary p-1.5 rounded cursor-pointer"
+                    >
+                      {pg.emergency_paused ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDisconnectId(pg.id)}
+                      title="Disconnect Page"
+                      aria-label="Disconnect Page"
+                      className="btn-secondary p-1.5 rounded text-[var(--text-muted)] hover:text-[var(--status-error-text)] cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           );
         })}
       </div>
 
-      {detail?.page && (
+      {detail?.page && (() => {
+        const profileSignals = [
+          profileForm.niche,
+          profileForm.audienceSummary,
+          profileForm.brandVoice,
+          profileForm.preferredWritingStyle,
+          profileForm.contentCategories,
+          profileForm.businessDescription,
+          profileForm.productsServices,
+          profileForm.brandPersonality,
+        ];
+        const filledCount = profileSignals.filter((v) => String(v || '').trim().length > 0).length;
+        const completenessPct = Math.round((filledCount / profileSignals.length) * 100);
+        const perms = detail.permissions ?? [];
+        const grantedCount = perms.filter((p: any) => p.status === 'GRANTED').length;
+        const grantPct = perms.length > 0 ? Math.round((grantedCount / perms.length) * 100) : 0;
+
+        const kbCounts = new Map<string, number>();
+        for (const item of knowledgeItems) {
+          const cat = String(item.category || 'other');
+          kbCounts.set(cat, (kbCounts.get(cat) ?? 0) + 1);
+        }
+        const topKbCats = Array.from(kbCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4);
+
+        const fbCounts = new Map<string, number>();
+        for (const f of learningData.feedbackHistory) {
+          const t = String(f.feedback_type || 'FEEDBACK');
+          fbCounts.set(t, (fbCounts.get(t) ?? 0) + 1);
+        }
+        const topFbTypes = Array.from(fbCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4);
+
+        return (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <form onSubmit={handleSaveProfile} className="lg:col-span-8 surface-card rounded-2xl p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -966,11 +1072,32 @@ export const PagesView: React.FC<{
                 type="button"
                 onClick={handleAnalyze}
                 disabled={analyzing}
-                className="btn-accent-subtle inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer"
+                className="btn-accent-subtle inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${analyzing ? 'animate-spin' : ''}`} />
                 <span>{analyzing ? 'Analyzing...' : 'Refresh with Page Agent'}</span>
               </button>
+            </div>
+
+            {/* Visual Profile Readiness Bar */}
+            <div className="surface-inset rounded-xl p-3.5 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[var(--text-secondary)] font-medium">
+                  Brand &amp; Audience Signal Completeness
+                </span>
+                <span className="font-mono tabular-nums text-[var(--accent-cyan)] font-semibold">
+                  {filledCount}/{profileSignals.length} fields ({completenessPct}%)
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                <div
+                  className="h-full rounded-sm transition-all duration-300"
+                  style={{
+                    width: `${Math.max(4, completenessPct)}%`,
+                    backgroundColor: completenessPct >= 75 ? 'var(--accent-teal)' : 'var(--accent-cyan)',
+                  }}
+                />
+              </div>
             </div>
 
             {statusMsg && (
@@ -1164,8 +1291,8 @@ export const PagesView: React.FC<{
             </div>
 
             {brandProposal && (
-              <div className="rounded-xl border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/5 p-4 space-y-2">
-                <div className="flex items-center justify-between">
+              <div className="surface-inset rounded-xl border border-[var(--border-selected)] p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[var(--text-primary)]">
                     Detected Brand Profile ({brandProposal.confidence} confidence, {brandProposal.sampleSize} posts)
                   </span>
@@ -1173,28 +1300,42 @@ export const PagesView: React.FC<{
                     type="button"
                     onClick={() => void handleBrandApply()}
                     disabled={brandBusy}
-                    className="text-[11px] px-2.5 py-1 rounded-lg bg-[var(--color-accent)] text-white font-medium disabled:opacity-50"
+                    className="btn-primary text-[11px] px-3 py-1.5 rounded-lg font-medium disabled:opacity-50 cursor-pointer"
                   >
                     Apply to Profile
                   </button>
                 </div>
-                <div className="text-[11px] text-[var(--text-secondary)] space-y-1">
-                  {brandProposal.writingStyle && <div><span className="text-[var(--text-muted)]">Style:</span> {brandProposal.writingStyle}</div>}
-                  {brandProposal.tone && <div><span className="text-[var(--text-muted)]">Tone:</span> {brandProposal.tone}</div>}
-                  {brandProposal.captionStructure && <div><span className="text-[var(--text-muted)]">Structure:</span> {brandProposal.captionStructure}</div>}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-[var(--text-secondary)]">
+                  {brandProposal.writingStyle && (
+                    <div className="bg-[var(--bg-card)] rounded-lg px-2.5 py-1.5">
+                      <span className="text-[var(--text-muted)]">Style:</span> {brandProposal.writingStyle}
+                    </div>
+                  )}
+                  {brandProposal.tone && (
+                    <div className="bg-[var(--bg-card)] rounded-lg px-2.5 py-1.5">
+                      <span className="text-[var(--text-muted)]">Tone:</span> {brandProposal.tone}
+                    </div>
+                  )}
+                  {brandProposal.captionStructure && (
+                    <div className="sm:col-span-2 bg-[var(--bg-card)] rounded-lg px-2.5 py-1.5">
+                      <span className="text-[var(--text-muted)]">Structure:</span> {brandProposal.captionStructure}
+                    </div>
+                  )}
                   {Array.isArray(brandProposal.vocabulary) && brandProposal.vocabulary.length > 0 && (
-                    <div><span className="text-[var(--text-muted)]">Vocabulary:</span> {brandProposal.vocabulary.slice(0, 12).join(', ')}</div>
+                    <div className="sm:col-span-2 bg-[var(--bg-card)] rounded-lg px-2.5 py-1.5">
+                      <span className="text-[var(--text-muted)]">Vocabulary:</span> {brandProposal.vocabulary.slice(0, 12).join(', ')}
+                    </div>
                   )}
                 </div>
               </div>
             )}
 
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => void handleBrandAnalyze()}
                 disabled={brandBusy}
-                className="text-xs px-3 py-2 rounded-lg border border-[var(--border-color)] hover:border-[var(--color-accent)]/40 disabled:opacity-50"
+                className="btn-secondary text-xs px-3.5 py-2 rounded-lg font-medium disabled:opacity-50 cursor-pointer"
               >
                 {brandBusy ? 'Analyzing…' : 'Detect Brand Voice from Posts'}
               </button>
@@ -1209,12 +1350,36 @@ export const PagesView: React.FC<{
           </form>
 
           <div className="lg:col-span-4 surface-card rounded-2xl p-6 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Shield className="w-4 h-4 text-[var(--accent-cyan)]" />
-              <span>Meta Permission Diagnostics</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <Shield className="w-4 h-4 text-[var(--accent-cyan)]" />
+                <span>Meta Permission Diagnostics</span>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-[var(--accent-teal-hover)]">
+                {grantedCount}/{perms.length}
+              </span>
             </div>
+
+            {perms.length > 0 && (
+              <div className="surface-inset rounded-xl p-3 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[var(--text-muted)]">Granted Scope Coverage</span>
+                  <span className="font-mono tabular-nums font-medium text-[var(--text-primary)]">{grantPct}%</span>
+                </div>
+                <div className="h-1.5 w-full rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                  <div
+                    className="h-full rounded-sm transition-all duration-300"
+                    style={{
+                      width: `${Math.max(4, grantPct)}%`,
+                      backgroundColor: grantPct === 100 ? 'var(--accent-teal)' : 'var(--status-warning)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="divide-y divide-[var(--border-subtle)] text-xs">
-              {(detail.permissions ?? []).map((perm: any) => (
+              {perms.map((perm: any) => (
                 <div key={perm.scope} className="py-2.5 flex items-center justify-between gap-2">
                   <div>
                     <div className="font-mono text-[var(--text-primary)]">{perm.scope}</div>
@@ -1223,7 +1388,7 @@ export const PagesView: React.FC<{
                     </div>
                   </div>
                   <span
-                    className={`inline-flex items-center gap-1 font-medium ${
+                    className={`inline-flex items-center gap-1 font-medium shrink-0 ${
                       perm.status === 'GRANTED' ? 'text-[var(--status-success-text)]' : 'text-[var(--status-warning-text)]'
                     }`}
                   >
@@ -1252,11 +1417,40 @@ export const PagesView: React.FC<{
                   Page Knowledge Center ({detail.page.page_name})
                 </h2>
               </div>
-              <span className="text-xs text-[var(--text-muted)] tabular-nums">{knowledgeItems.length} verified entries</span>
+              <span className="text-xs font-mono text-[var(--text-muted)] tabular-nums">{knowledgeItems.length} verified entries</span>
             </div>
             <p className="text-xs text-[var(--text-muted)]">
               Facts stored here are strictly isolated to this Page and used by Content &amp; Community AI. Missing facts trigger safe human escalation.
             </p>
+            {topKbCats.length > 0 && (
+              <div className="surface-inset rounded-xl p-3 space-y-2">
+                <div className="flex h-2 w-full rounded-sm overflow-hidden gap-0.5">
+                  {topKbCats.map(([cat, count], idx) => (
+                    <div
+                      key={cat}
+                      style={{
+                        width: `${(count / Math.max(1, knowledgeItems.length)) * 100}%`,
+                        backgroundColor:
+                          idx === 0
+                            ? 'var(--accent-cyan)'
+                            : idx === 1
+                              ? 'var(--accent-teal)'
+                              : idx === 2
+                                ? 'var(--status-info-text)'
+                                : 'var(--text-muted)',
+                      }}
+                    />
+                  ))}
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                  {topKbCats.map(([cat, count]) => (
+                    <span key={cat} className="font-mono tabular-nums">
+                      {cat.replace(/_/g, ' ')}: {count}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <form
               onSubmit={async (e) => {
@@ -1386,13 +1580,37 @@ export const PagesView: React.FC<{
 
           {/* Stage 2: Inspectable Self-Improving Learning Profile */}
           <div className="lg:col-span-5 surface-card rounded-2xl p-6 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Sparkles className="w-4 h-4 text-[var(--accent-teal)]" />
-              <span>Inspectable Page Learning &amp; Feedback Provenance</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <Sparkles className="w-4 h-4 text-[var(--accent-teal)]" />
+                <span>Inspectable Page Learning &amp; Feedback Provenance</span>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-[var(--text-muted)]">
+                {learningData.learnedPatterns.length} rules
+              </span>
             </div>
             <p className="text-xs text-[var(--text-muted)]">
               Preferences learned automatically from operator edits, approvals, rejections, and human reply corrections.
             </p>
+            {topFbTypes.length > 0 && (
+              <div className="surface-inset rounded-xl p-3 space-y-2">
+                <div className="text-[11px] font-medium text-[var(--text-secondary)]">Feedback Signal Mix</div>
+                <div className="space-y-1.5">
+                  {topFbTypes.map(([fbType, count]) => (
+                    <div key={fbType} className="flex items-center gap-2 text-[11px]">
+                      <span className="font-mono text-[var(--text-muted)] w-28 truncate">{fbType}</span>
+                      <div className="flex-1 h-1.5 rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                        <div
+                          className="h-full rounded-sm bg-[var(--accent-teal)]"
+                          style={{ width: `${(count / Math.max(1, learningData.feedbackHistory.length)) * 100}%` }}
+                        />
+                      </div>
+                      <span className="font-mono tabular-nums text-[var(--text-primary)] w-6 text-right">{count}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="space-y-1.5 max-h-40 overflow-y-auto">
               {learningData.learnedPatterns.map((pat, i) => (
                 <div key={i} className="text-xs text-[var(--status-info-text)] py-1.5 border-b border-[var(--border-subtle)]">
@@ -1413,7 +1631,8 @@ export const PagesView: React.FC<{
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

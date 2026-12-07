@@ -77,7 +77,7 @@ export const Header: React.FC<HeaderProps> = ({
   }, [pageDropdownOpen]);
 
   const selectedPage = pages.find((p) => p.id === selectedPageId);
-  const padClass = 'px-3.5 sm:px-6';
+  const padClass = 'px-3 sm:px-6';
 
   const filteredPages = pages.filter((p) =>
     p.page_name.toLowerCase().includes(pageSearch.toLowerCase()) ||
@@ -86,21 +86,21 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header
-      className={`h-16 ${padClass} glass-header sticky top-0 z-20 flex items-center justify-between gap-3 sm:gap-4 shrink-0 select-none border-b border-[var(--border-default)] shadow-[0_2px_8px_rgba(0,0,0,0.06)]`}
+      className={`h-16 ${padClass} glass-header sticky top-0 z-20 flex items-center justify-between gap-2 sm:gap-4 shrink-0 select-none border-b border-[var(--border-default)] shadow-[0_2px_8px_rgba(0,0,0,0.06)] w-full max-w-full overflow-x-clip`}
     >
       {/* Left: Breadcrumbs & System Status */}
-      <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+      <div className="flex items-center gap-2 sm:gap-3.5 min-w-0">
         <button
           type="button"
           onClick={onOpenMobileMenu}
           aria-label="Open navigation menu"
-          className="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] transition-colors cursor-pointer shrink-0"
+          className="lg:hidden inline-flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] transition-colors cursor-pointer shrink-0"
         >
           <Menu className="w-4 h-4" />
         </button>
 
         {/* Refined Breadcrumb Pill */}
-        <div className="flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--bg-inset)]/60 border border-[var(--border-subtle)] text-xs min-w-0 max-w-[200px] sm:max-w-none">
+        <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-xl bg-[var(--bg-inset)]/60 border border-[var(--border-subtle)] text-xs min-w-0 max-w-[130px] sm:max-w-none">
           <div className="w-2 h-2 rounded-full bg-[var(--accent-cyan)] shadow-[0_0_8px_var(--accent-cyan)] shrink-0 animate-pulse" />
           <span className="text-[var(--text-muted)] font-medium truncate hidden md:inline">
             {workspaceName}
@@ -154,7 +154,7 @@ export const Header: React.FC<HeaderProps> = ({
             onClick={() => setPageDropdownOpen((prev) => !prev)}
             aria-expanded={pageDropdownOpen}
             aria-label="Switch Facebook Page"
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] hover:border-[var(--border-selected)] text-xs text-[var(--text-primary)] transition-all cursor-pointer shadow-xs max-w-[150px] sm:max-w-[220px]"
+            className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] hover:border-[var(--border-selected)] text-xs text-[var(--text-primary)] transition-all cursor-pointer shadow-xs max-w-[110px] sm:max-w-[220px]"
           >
             {selectedPageId === 'all' ? (
               <Layers className="w-3.5 h-3.5 text-[var(--accent-cyan)] shrink-0" />
@@ -301,10 +301,10 @@ export const Header: React.FC<HeaderProps> = ({
         <button
           type="button"
           onClick={onNewPost}
-          className="btn-primary inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shadow-sm hover:shadow-[0_0_16px_rgba(69,217,224,0.35)] transition-all cursor-pointer"
+          className="btn-primary inline-flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shadow-sm hover:shadow-[0_0_16px_rgba(69,217,224,0.35)] transition-all cursor-pointer shrink-0"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>New Post</span>
+          <span className="hidden sm:inline">New Post</span>
         </button>
       </div>
     </header>

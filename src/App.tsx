@@ -126,6 +126,28 @@ export default function App() {
     } catch {}
   };
   const [selectedTopicForStudio, setSelectedTopicForStudio] = useState<Record<string, any> | null>(null);
+  const [studioContext, setStudioContext] = useState<{
+    mode: 'ai' | 'custom' | 'scheduled';
+    contentId: string | null;
+    key: number;
+  }>({ mode: 'custom', contentId: null, key: 0 });
+
+  const openStudio = (opts?: {
+    mode?: 'ai' | 'custom' | 'scheduled';
+    contentId?: string | null;
+    clearTopic?: boolean;
+  }) => {
+    if (opts?.clearTopic || opts?.contentId) {
+      setSelectedTopicForStudio(null);
+    }
+    setStudioContext((prev) => ({
+      mode: opts?.mode ?? (opts?.contentId ? 'custom' : 'custom'),
+      contentId: opts?.contentId ?? null,
+      key: prev.key + 1,
+    }));
+    setActiveNav('studio');
+  };
+
   const [workspaceMeta, setWorkspaceMeta] = useState<any>(null);
   const [aiStatus, setAiStatus] = useState<{
     hasUsableKey: boolean;
@@ -402,7 +424,7 @@ export default function App() {
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeNav);
 
   return (
-    <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)] flex overflow-x-clip">
+    <div className="min-h-screen w-full max-w-full bg-[var(--bg-app)] text-[var(--text-primary)] flex overflow-x-clip">
       <Sidebar
         activeNav={activeNav}
         onSelectNav={setActiveNav}
@@ -419,7 +441,7 @@ export default function App() {
       />
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 w-full max-w-full overflow-x-clip">
         <Header
           workspaceName={workspaceMeta?.name || session.workspace.name}
           activeNavLabel={activeNav === 'settings' ? 'Settings' : activeNavMeta?.label || 'Dashboard'}
@@ -433,8 +455,7 @@ export default function App() {
             void refreshProactiveAlerts();
           }}
           onNewPost={() => {
-            setSelectedTopicForStudio(null);
-            setActiveNav('studio');
+            openStudio({ mode: 'custom', clearTopic: true });
           }}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenSettings={() => setActiveNav('settings')}
@@ -443,7 +464,7 @@ export default function App() {
           localAi={localAiStatus}
         />
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto min-w-0">
+        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto min-w-0 overflow-x-clip">
           {aiStatus &&
             activeNav !== 'settings' &&
             (!aiStatus.hasUsableKey ||
@@ -472,16 +493,18 @@ export default function App() {
             )}
 
           {activeNav === 'dashboard' && (
-            <>
+            <div className="space-y-6">
               <DashboardView
                 api={api}
                 pages={pages}
+                selectedPageId={selectedPageId}
                 onNavigate={setActiveNav}
+                onOpenStudio={(opts) => openStudio({ ...opts, clearTopic: true })}
                 onRefreshPages={refreshPagesAndWorkspace}
               />
               <DailyBriefingCard api={api} pages={pages} selectedPageId={selectedPageId} />
               <ActivityCenterCard api={api} selectedPageId={selectedPageId} onNavigate={setActiveNav} />
-            </>
+            </div>
           )}
           {activeNav === 'director' && (
             <DirectorView api={api} pages={pages} selectedPageId={selectedPageId} />
@@ -511,25 +534,46 @@ export default function App() {
               selectedPageId={selectedPageId}
               onDraftFromTopic={(topic) => {
                 setSelectedTopicForStudio(topic);
-                setActiveNav('studio');
+                openStudio({ mode: 'ai' });
               }}
               onOpenGrowth={() => setActiveNav('growth')}
             />
           )}
           {activeNav === 'studio' && (
             <ContentStudioView
+              key={studioContext.key}
               api={api}
               pages={pages}
               selectedPageId={selectedPageId}
               initialTopic={selectedTopicForStudio}
+              initialMode={studioContext.mode}
+              editingContentId={studioContext.contentId}
+              workspaceTimezone={workspaceMeta?.timezone || 'UTC'}
+              onClearEditing={() =>
+                setStudioContext((prev) => ({ ...prev, contentId: null }))
+              }
               onNavigate={setActiveNav}
             />
           )}
           {activeNav === 'calendar' && (
-            <CalendarView api={api} pages={pages} selectedPageId={selectedPageId} />
+            <CalendarView
+              api={api}
+              pages={pages}
+              selectedPageId={selectedPageId}
+              workspaceTimezone={workspaceMeta?.timezone || 'UTC'}
+              onEditInStudio={(contentId) => openStudio({ contentId, clearTopic: true })}
+              onNewScheduledPost={() => openStudio({ mode: 'scheduled', clearTopic: true })}
+            />
           )}
           {activeNav === 'queue' && (
-            <PublishingQueueView api={api} selectedPageId={selectedPageId} />
+            <PublishingQueueView
+              api={api}
+              pages={pages}
+              selectedPageId={selectedPageId}
+              workspaceTimezone={workspaceMeta?.timezone || 'UTC'}
+              onEditInStudio={(contentId) => openStudio({ contentId, clearTopic: true })}
+              onCreatePost={(mode) => openStudio({ mode, clearTopic: true })}
+            />
           )}
           {activeNav === 'inbox' && (
             <CommunityInboxView api={api} pages={pages} selectedPageId={selectedPageId} />
@@ -538,32 +582,32 @@ export default function App() {
             <LeadCenterView api={api} pages={pages} selectedPageId={selectedPageId} />
           )}
           {activeNav === 'growth' && (
-            <>
+            <div className="space-y-6">
               <GrowthAndLabView api={api} pages={pages} selectedPageId={selectedPageId} />
               <GrowthForecastCard api={api} pages={pages} selectedPageId={selectedPageId} />
-            </>
+            </div>
           )}
           {activeNav === 'analytics' && (
-            <>
+            <div className="space-y-6">
               <AnalyticsView api={api} pages={pages} selectedPageId={selectedPageId} />
               <AudienceIntelligenceCard api={api} pages={pages} selectedPageId={selectedPageId} />
               <SocialListeningCard api={api} pages={pages} selectedPageId={selectedPageId} />
-            </>
+            </div>
           )}
           {activeNav === 'strategy' && (
             <StrategyView api={api} pages={pages} selectedPageId={selectedPageId} />
           )}
           {activeNav === 'automation' && (
-            <>
+            <div className="space-y-6">
               <AutomationView api={api} pages={pages} />
               <AutomationHealthCard api={api} />
-            </>
+            </div>
           )}
           {activeNav === 'integrations' && (
             <IntegrationsView api={api} onRefreshPages={refreshPagesAndWorkspace} />
           )}
           {activeNav === 'settings' && (
-            <>
+            <div className="space-y-6">
               <SettingsView
                 api={api}
                 workspace={workspaceMeta}
@@ -571,7 +615,7 @@ export default function App() {
               />
               <BackupManagerCard api={api} />
               <MacOSBackgroundCard api={api} />
-            </>
+            </div>
           )}
         </main>
       </div>
@@ -581,7 +625,7 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-label="Proactive AI Intelligence Alerts"
-          className="fixed inset-0 z-50 flex justify-end bg-[#071117]/70 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex justify-end bg-[#071117]/70 backdrop-blur-xs overflow-hidden"
         >
           <div className="w-full max-w-md glass-overlay border-l border-[var(--border-default)] h-full flex flex-col shadow-[var(--shadow-elevated)]">
             <div className="p-5 border-b border-[var(--border-default)] flex items-center justify-between gap-3">

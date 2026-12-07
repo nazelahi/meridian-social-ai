@@ -5,6 +5,14 @@ import { PageSummary } from './DashboardAndPages.tsx';
 import { KpiCard } from '../components/KpiCard.tsx';
 import { KpiSeriesPoint } from '../utils/kpiMetrics.ts';
 
+function safeJsonParse(raw: any, fallback: any) {
+  try {
+    return typeof raw === 'string' ? JSON.parse(raw) : raw || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export const GrowthAndLabView: React.FC<{
   api: ApiClient;
   pages: PageSummary[];
@@ -152,6 +160,8 @@ export const GrowthAndLabView: React.FC<{
     }
   };
 
+  const totalAttrLeads = campaigns.reduce((sum, c) => sum + Number(c.attributed_leads || 0), 0);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -178,7 +188,6 @@ export const GrowthAndLabView: React.FC<{
 
       {(() => {
         const activeCampaigns = campaigns.filter((c) => c.status === 'ACTIVE').length;
-        const totalAttrLeads = campaigns.reduce((sum, c) => sum + Number(c.attributed_leads || 0), 0);
         const campLeadBars: KpiSeriesPoint[] = campaigns.map((c) => ({
           label: c.name,
           value: Number(c.attributed_leads || 0),
@@ -252,7 +261,7 @@ export const GrowthAndLabView: React.FC<{
               key={t.id}
               type="button"
               onClick={() => setTab(t.id as any)}
-              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
                 active ? 'segmented-item-active' : 'segmented-item-idle'
               }`}
             >
@@ -303,20 +312,55 @@ export const GrowthAndLabView: React.FC<{
             </div>
           </form>
 
+          {campaigns.length > 0 && totalAttrLeads > 0 && (
+            <div className="surface-card rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[var(--text-primary)]">Lead Attribution Share by Campaign</span>
+                <span className="font-mono tabular-nums text-[var(--accent-teal-hover)]">
+                  {totalAttrLeads} attributed leads
+                </span>
+              </div>
+              <div className="space-y-2">
+                {campaigns.map((c) => {
+                  const leads = Number(c.attributed_leads || 0);
+                  const pct = totalAttrLeads > 0 ? Math.round((leads / totalAttrLeads) * 100) : 0;
+                  return (
+                    <div key={c.id} className="flex items-center gap-3 text-xs">
+                      <span className="text-[var(--text-secondary)] truncate w-44 shrink-0">{c.name}</span>
+                      <div className="flex-1 h-2 rounded-sm bg-[var(--bg-inset)] overflow-hidden">
+                        <div
+                          className="h-full rounded-sm bg-[var(--accent-teal)]"
+                          style={{ width: leads > 0 ? `${Math.max(4, pct)}%` : '0%' }}
+                        />
+                      </div>
+                      <span className="font-mono tabular-nums text-[var(--text-primary)] w-16 text-right">
+                        {leads} ({pct}%)
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="space-y-4">
             {campaigns.map((c) => {
-              const themes = JSON.parse(c.key_themes_json || '[]') as string[];
+              const themes = safeJsonParse(c.key_themes_json, []) as string[];
               const recs = campRecs.filter((r) => r.campaign_id === c.id);
+              const leads = Number(c.attributed_leads || 0);
               return (
                 <div key={c.id} className="surface-card rounded-2xl p-6 space-y-4">
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div>
                       <div className="text-xs text-[var(--text-muted)]">
-                        <span className="text-[var(--accent-cyan)] font-medium">{c.page_name}</span> · {c.status} ·{' '}
-                        <span className="tabular-nums">{c.attributed_leads || 0} attributed leads</span> · {c.start_date} to {c.end_date}
+                        <span className="text-[var(--accent-cyan)] font-medium">{c.page_name}</span> ·{' '}
+                        <span className="font-mono text-[var(--text-primary)]">{c.status}</span> ·{' '}
+                        <span className="tabular-nums font-mono">{leads} attributed leads</span> · {c.start_date} to {c.end_date}
                       </div>
                       <h3 className="text-lg font-semibold text-[var(--text-primary)] mt-1">{c.name}</h3>
-                      <p className="text-xs text-[var(--text-secondary)] mt-1">Objective: {c.objective} · Audience: {c.target_audience}</p>
+                      <p className="text-xs text-[var(--text-secondary)] mt-1">
+                        Objective: {c.objective} · Audience: {c.target_audience}
+                      </p>
                     </div>
                     <div className="flex items-center gap-2">
                       {c.status === 'DRAFT' && (
@@ -343,9 +387,18 @@ export const GrowthAndLabView: React.FC<{
                       </button>
                     </div>
                   </div>
-                  <div className="text-xs text-[var(--text-muted)]">
-                    Themes: {themes.join(' · ')}
-                  </div>
+                  {themes.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {themes.map((th, idx) => (
+                        <span
+                          key={idx}
+                          className="surface-inset px-2.5 py-1 rounded-md text-[11px] text-[var(--text-secondary)]"
+                        >
+                          {th}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <div className="text-xs text-[var(--accent-teal-hover)]">
                     Lead Strategy: {c.lead_capture_plan} · Guardrail: {c.budget_note}
                   </div>
@@ -444,12 +497,21 @@ export const GrowthAndLabView: React.FC<{
             <div className="surface-card rounded-2xl p-6 space-y-4">
               <h3 className="text-sm font-semibold text-[var(--text-primary)]">Content Gaps &amp; Differentiation</h3>
               {compReports.map((r) => {
-                const gaps = JSON.parse(r.content_gaps_json || '[]') as Array<any>;
+                const gaps = safeJsonParse(r.content_gaps_json, []) as Array<any>;
+                const oppScore = Math.max(0, Math.min(100, Number(r.opportunity_score || 0)));
                 return (
-                  <div key={r.id} className="surface-inset p-4 rounded-xl text-xs space-y-2">
-                    <div className="flex justify-between">
+                  <div key={r.id} className="surface-inset p-4 rounded-xl text-xs space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-[var(--accent-cyan)] font-medium">{r.page_name}</span>
-                      <span className="font-mono tabular-nums text-[var(--accent-teal-hover)]">Opportunity {r.opportunity_score}/100</span>
+                      <span className="font-mono tabular-nums font-semibold text-[var(--accent-teal-hover)]">
+                        Opportunity {oppScore}/100
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                      <div
+                        className="h-full rounded-sm bg-[var(--accent-teal)]"
+                        style={{ width: `${Math.max(5, oppScore)}%` }}
+                      />
                     </div>
                     <p className="text-[var(--text-primary)]">{r.summary}</p>
                     {gaps.map((g, i) => (
@@ -504,101 +566,173 @@ export const GrowthAndLabView: React.FC<{
             </div>
           </form>
 
-          <div className="space-y-3">
-            {experiments.map((ex) => (
-              <div key={ex.id} className="surface-card rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-                <div className="space-y-1 text-xs">
-                  <div className="text-[var(--text-muted)]">
-                    <span className="text-[var(--accent-cyan)] font-medium">{ex.page_name}</span> · Variable: {ex.variable_tested} ·{' '}
-                    <span className="font-mono text-[var(--text-primary)]">{ex.status}</span>
-                  </div>
-                  <div className="text-base font-semibold text-[var(--text-primary)]">{ex.title}</div>
-                  <div className="text-[var(--text-secondary)]">Hypothesis: {ex.hypothesis}</div>
-                  <div className="text-[var(--status-warning-text)]">{ex.confidence_note}</div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {ex.status === 'RUNNING' && (
-                    evaluatingId === ex.id ? (
-                      <div className="flex flex-wrap items-end gap-2">
-                        <div>
-                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Samples A</label>
-                          <input
-                            type="number"
-                            min="0"
-                            value={evalForm.sampleA}
-                            onChange={(e) => setEvalForm((f) => ({ ...f, sampleA: e.target.value }))}
-                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Samples B</label>
-                          <input
-                            type="number"
-                            min="0"
-                            value={evalForm.sampleB}
-                            onChange={(e) => setEvalForm((f) => ({ ...f, sampleB: e.target.value }))}
-                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Rate A %</label>
-                          <input
-                            type="number"
-                            step="0.1"
-                            value={evalForm.metricRateA}
-                            onChange={(e) => setEvalForm((f) => ({ ...f, metricRateA: e.target.value }))}
-                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Rate B %</label>
-                          <input
-                            type="number"
-                            step="0.1"
-                            value={evalForm.metricRateB}
-                            onChange={(e) => setEvalForm((f) => ({ ...f, metricRateB: e.target.value }))}
-                            className="app-input w-20 px-2 py-1 rounded-lg text-xs"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await api.patch(`/api/experiments/${ex.id}`, {
-                              nextStatus: 'COMPLETED',
-                              sampleA: Number(evalForm.sampleA) || 0,
-                              sampleB: Number(evalForm.sampleB) || 0,
-                              metricRateA: Number(evalForm.metricRateA) || 0,
-                              metricRateB: Number(evalForm.metricRateB) || 0,
-                            });
-                            setEvaluatingId(null);
-                            setEvalForm({ sampleA: '', sampleB: '', metricRateA: '', metricRateB: '' });
-                            await loadAll();
-                          }}
-                          className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
-                        >
-                          <Play className="w-3.5 h-3.5" /> Submit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => { setEvaluatingId(null); setEvalForm({ sampleA: '', sampleB: '', metricRateA: '', metricRateB: '' }); }}
-                          className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
-                        >
-                          Cancel
-                        </button>
+          <div className="space-y-4">
+            {experiments.map((ex) => {
+              const varA = safeJsonParse(ex.variant_a_json, {});
+              const varB = safeJsonParse(ex.variant_b_json, {});
+              const rateA = Number(ex.metric_rate_a ?? 0);
+              const rateB = Number(ex.metric_rate_b ?? 0);
+              const sampA = Number(ex.sample_a ?? 0);
+              const sampB = Number(ex.sample_b ?? 0);
+              const hasMetrics = ex.status === 'COMPLETED' && (rateA > 0 || rateB > 0 || sampA > 0 || sampB > 0);
+              const maxRate = Math.max(1, rateA, rateB);
+              return (
+                <div key={ex.id} className="surface-card rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="space-y-1 text-xs">
+                      <div className="text-[var(--text-muted)]">
+                        <span className="text-[var(--accent-cyan)] font-medium">{ex.page_name}</span> · Variable: {ex.variable_tested} ·{' '}
+                        <span className="font-mono text-[var(--text-primary)]">{ex.status}</span>
                       </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setEvaluatingId(ex.id)}
-                        className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5" /> Complete &amp; Evaluate
-                      </button>
-                    )
-                  )}
+                      <div className="text-base font-semibold text-[var(--text-primary)]">{ex.title}</div>
+                      <div className="text-[var(--text-secondary)]">Hypothesis: {ex.hypothesis}</div>
+                      {ex.confidence_note && (
+                        <div className="text-[var(--status-warning-text)]">{ex.confidence_note}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {ex.status === 'RUNNING' && (
+                        evaluatingId === ex.id ? (
+                          <div className="flex flex-wrap items-end gap-2">
+                            <div>
+                              <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Samples A</label>
+                              <input
+                                type="number"
+                                min="0"
+                                value={evalForm.sampleA}
+                                onChange={(e) => setEvalForm((f) => ({ ...f, sampleA: e.target.value }))}
+                                className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Samples B</label>
+                              <input
+                                type="number"
+                                min="0"
+                                value={evalForm.sampleB}
+                                onChange={(e) => setEvalForm((f) => ({ ...f, sampleB: e.target.value }))}
+                                className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Rate A %</label>
+                              <input
+                                type="number"
+                                step="0.1"
+                                value={evalForm.metricRateA}
+                                onChange={(e) => setEvalForm((f) => ({ ...f, metricRateA: e.target.value }))}
+                                className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-[var(--text-muted)] mb-0.5">Rate B %</label>
+                              <input
+                                type="number"
+                                step="0.1"
+                                value={evalForm.metricRateB}
+                                onChange={(e) => setEvalForm((f) => ({ ...f, metricRateB: e.target.value }))}
+                                className="app-input w-20 px-2 py-1 rounded-lg text-xs"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await api.patch(`/api/experiments/${ex.id}`, {
+                                  nextStatus: 'COMPLETED',
+                                  sampleA: Number(evalForm.sampleA) || 0,
+                                  sampleB: Number(evalForm.sampleB) || 0,
+                                  metricRateA: Number(evalForm.metricRateA) || 0,
+                                  metricRateB: Number(evalForm.metricRateB) || 0,
+                                });
+                                setEvaluatingId(null);
+                                setEvalForm({ sampleA: '', sampleB: '', metricRateA: '', metricRateB: '' });
+                                await loadAll();
+                              }}
+                              className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                            >
+                              <Play className="w-3.5 h-3.5" /> Submit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEvaluatingId(null);
+                                setEvalForm({ sampleA: '', sampleB: '', metricRateA: '', metricRateB: '' });
+                              }}
+                              className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setEvaluatingId(ex.id)}
+                            className="btn-success inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5" /> Complete &amp; Evaluate
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Variant A vs Variant B Visual Comparison Strip */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <div
+                      className={`surface-inset rounded-xl p-3.5 space-y-2 border ${
+                        ex.winning_variant === 'A' ? 'border-[var(--accent-teal)]' : 'border-[var(--border-subtle)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-semibold text-[var(--accent-cyan)]">
+                          Variant A {ex.winning_variant === 'A' ? '· Winner' : ''}
+                        </span>
+                        {hasMetrics && (
+                          <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                            {rateA.toFixed(1)}% ({sampA} samples)
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[var(--text-secondary)]">{varA.label || 'Control / Variant A'}</div>
+                      {hasMetrics && (
+                        <div className="h-1.5 w-full rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                          <div
+                            className="h-full rounded-sm bg-[var(--accent-cyan)]"
+                            style={{ width: `${Math.max(5, Math.round((rateA / maxRate) * 100))}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      className={`surface-inset rounded-xl p-3.5 space-y-2 border ${
+                        ex.winning_variant === 'B' ? 'border-[var(--accent-teal)]' : 'border-[var(--border-subtle)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-semibold text-[var(--accent-teal-hover)]">
+                          Variant B {ex.winning_variant === 'B' ? '· Winner' : ''}
+                        </span>
+                        {hasMetrics && (
+                          <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                            {rateB.toFixed(1)}% ({sampB} samples)
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[var(--text-secondary)]">{varB.label || 'Challenger / Variant B'}</div>
+                      {hasMetrics && (
+                        <div className="h-1.5 w-full rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                          <div
+                            className="h-full rounded-sm bg-[var(--accent-teal)]"
+                            style={{ width: `${Math.max(5, Math.round((rateB / maxRate) * 100))}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             {experiments.length === 0 && (
               <div className="surface-card rounded-2xl p-10 text-center text-sm text-[var(--text-muted)]">
                 No controlled experiments created yet. Overlap protection blocks two running tests on the same Page.
@@ -623,19 +757,32 @@ export const GrowthAndLabView: React.FC<{
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {opportunities.map((opp) => (
-              <div key={opp.id} className="surface-card rounded-2xl p-5 space-y-2 text-xs">
-                <div className="flex justify-between text-[var(--text-muted)]">
-                  <span className="text-[var(--accent-cyan)] font-medium">{opp.page_name} · {opp.opportunity_type}</span>
-                  <span className="font-mono tabular-nums text-[var(--accent-teal-hover)]">Confidence {opp.confidence_score}%</span>
+            {opportunities.map((opp) => {
+              const conf = Math.max(0, Math.min(100, Number(opp.confidence_score || 0)));
+              return (
+                <div key={opp.id} className="surface-card rounded-2xl p-5 space-y-3 text-xs">
+                  <div className="flex justify-between text-[var(--text-muted)]">
+                    <span className="text-[var(--accent-cyan)] font-medium">
+                      {opp.page_name} · {opp.opportunity_type}
+                    </span>
+                    <span className="font-mono tabular-nums font-semibold text-[var(--accent-teal-hover)]">
+                      Confidence {conf}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-sm bg-[var(--bg-inset)] overflow-hidden">
+                    <div
+                      className="h-full rounded-sm bg-[var(--accent-teal)]"
+                      style={{ width: `${Math.max(5, conf)}%` }}
+                    />
+                  </div>
+                  <div className="text-base font-semibold text-[var(--text-primary)]">{opp.title}</div>
+                  <p className="text-[var(--text-secondary)]">{opp.evidence_summary}</p>
+                  <div className="pt-2 border-t border-[var(--border-subtle)] text-[var(--status-info-text)]">
+                    Suggested Offer / Post: {opp.suggested_offer_or_post}
+                  </div>
                 </div>
-                <div className="text-base font-semibold text-[var(--text-primary)]">{opp.title}</div>
-                <p className="text-[var(--text-secondary)]">{opp.evidence_summary}</p>
-                <div className="pt-2 border-t border-[var(--border-subtle)] text-[var(--status-info-text)]">
-                  Suggested Offer / Post: {opp.suggested_offer_or_post}
-                </div>
-              </div>
-            ))}
+              );
+            })}
             {opportunities.length === 0 && (
               <div className="md:col-span-2 surface-card rounded-2xl p-10 text-center text-sm text-[var(--text-muted)]">
                 Click "Detect Business Opportunities" to synthesize buying signals, recurring questions, and momentum trends.

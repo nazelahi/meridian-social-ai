@@ -10,6 +10,15 @@ export class ApiError extends Error {
   }
 }
 
+export interface UploadedMediaResult {
+  id: string;
+  fileUrl: string;
+  mimeType: string;
+  mediaType: 'image' | 'video' | 'audio' | 'file';
+  fileSizeBytes: number;
+  originalFilename: string;
+}
+
 export function createApiClient(getToken: () => string | null, onUnauthorized: () => void) {
   async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     const token = getToken();
@@ -42,6 +51,61 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
     return (await res.text()) as unknown as T;
   }
 
+  function uploadMediaFile(
+    file: File,
+    pageId?: string | null,
+    onProgress?: (percent: number) => void,
+    scope: 'post' | 'messenger' = 'post'
+  ): Promise<UploadedMediaResult> {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', resolveApiUrl('/api/media/upload-binary'), true);
+      const token = getToken();
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+      xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+      xhr.setRequestHeader('x-media-mime', file.type || 'application/octet-stream');
+      xhr.setRequestHeader('x-media-filename', encodeURIComponent(file.name));
+      xhr.setRequestHeader('x-upload-scope', scope);
+      if (pageId) {
+        xhr.setRequestHeader('x-page-id', pageId);
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          onUnauthorized();
+        }
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}');
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(parsed as UploadedMediaResult);
+          } else {
+            reject(new ApiError(parsed?.error || `Upload failed (${xhr.status})`, xhr.status, parsed?.code));
+          }
+        } catch {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            reject(new ApiError('Invalid upload response from server', 500));
+          } else {
+            reject(new ApiError(xhr.responseText || `Upload failed (${xhr.status})`, xhr.status));
+          }
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new ApiError('Network error while uploading media file.', 0));
+      };
+
+      xhr.send(file);
+    });
+  }
+
   return {
     get: <T>(path: string) => request<T>(path, { method: 'GET' }),
     post: <T>(path: string, body?: unknown) =>
@@ -51,6 +115,7 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
     patch: <T>(path: string, body?: unknown) =>
       request<T>(path, { method: 'PATCH', body: body !== undefined ? JSON.stringify(body) : undefined }),
     del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
+    uploadMediaFile,
   };
 }
 

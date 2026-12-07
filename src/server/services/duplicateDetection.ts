@@ -142,7 +142,14 @@ export function checkDuplicateContent(params: DuplicateCheckParams): DuplicateCh
   const candTokens = tokenize(text);
   const candShingles = shingles(Array.from(candTokens));
 
-  const candidateMediaHash = params.mediaFilePath ? computeImageFileHash(params.mediaFilePath) : null;
+  let resolvedMediaPath = params.mediaFilePath ?? null;
+  if (!resolvedMediaPath && params.mediaUrl && params.mediaUrl.startsWith('/api/media/')) {
+    const fname = path.basename(params.mediaUrl.slice('/api/media/'.length));
+    if (fname) {
+      resolvedMediaPath = path.join(path.resolve(process.cwd(), 'data', 'media'), fname);
+    }
+  }
+  const candidateMediaHash = resolvedMediaPath ? computeImageFileHash(resolvedMediaPath) : null;
   if (candidateMediaHash) methodsUsed.push('image_file_hash');
 
   // Gather candidate content across workspace (drafts, scheduled, published)

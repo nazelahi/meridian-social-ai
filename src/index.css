@@ -68,6 +68,12 @@
     --status-info-text: #A5F3FC;
     --status-info-bg: rgba(69, 217, 224, 0.12);
     --status-info-border: rgba(69, 217, 224, 0.36);
+
+    --color-accent: var(--accent-cyan);
+    --border-color: var(--border-default);
+    --status-warning: #F59E0B;
+    --status-error: #F43F5E;
+    --status-success: #10B981;
   }
 
   .light {
@@ -125,6 +131,38 @@
     --status-info-text: #2563EB;
     --status-info-bg: rgba(37, 99, 235, 0.10);
     --status-info-border: rgba(37, 99, 235, 0.28);
+
+    --color-accent: var(--accent-cyan);
+    --border-color: var(--border-default);
+    --status-warning: #D97706;
+    --status-error: #DC2626;
+    --status-success: #059669;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
+    margin: 0;
+    padding: 0;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  #root {
+    width: 100%;
+    max-width: 100%;
+    min-height: 100vh;
+    min-height: 100dvh;
+    overflow-x: clip;
+    display: flex;
+    flex-direction: column;
   }
 
   body {
@@ -333,6 +371,10 @@
     border: 1px solid var(--border-selected);
     color: #B9F6F9;
     transition: background-color 150ms ease, border-color 150ms ease;
+  }
+
+  .light .btn-accent-subtle {
+    color: var(--accent-cyan-hover);
   }
 
   .btn-accent-subtle:hover:not(:disabled) {

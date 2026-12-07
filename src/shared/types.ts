@@ -414,3 +414,169 @@ export interface AIProviderConfigDTO {
   updatedAt: string | null;
 }
 
+export type ContentOrigin = 'ai_generated' | 'custom' | 'imported' | 'repurposed';
+
+export type PostFormat = 'text' | 'link' | 'photo' | 'multi_photo' | 'video';
+
+export type MediaAttachmentType = 'image' | 'video' | 'audio' | 'file';
+
+export type AIWritingAssistAction =
+  | 'improve'
+  | 'grammar'
+  | 'rewrite'
+  | 'hashtags'
+  | 'translate'
+  | 'shorten'
+  | 'expand';
+
+export interface MediaAttachmentDTO {
+  id?: string;
+  contentId?: string;
+  mediaType: MediaAttachmentType;
+  mediaUrl: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  sortOrder: number;
+  originalFilename?: string;
+  provider?: string;
+  aspectRatio?: string;
+  isSelected?: boolean;
+}
+
+export interface ContentPageOverrideDTO {
+  headline?: string;
+  bodyText?: string;
+  hashtags?: string[];
+  callToAction?: string;
+  linkUrl?: string;
+}
+
+export interface ContentPageTargetDTO {
+  id?: string;
+  contentId?: string;
+  pageId: string;
+  pageName?: string;
+  pictureUrl?: string | null;
+  customHeadline?: string | null;
+  customBodyText?: string | null;
+  customHashtags?: string[] | null;
+  customCallToAction?: string | null;
+  customLinkUrl?: string | null;
+  status: 'PENDING' | 'SCHEDULED' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED' | 'CANCELLED';
+  metaPostId?: string | null;
+  permalinkUrl?: string | null;
+  errorMessage?: string | null;
+  publishedAt?: string | null;
+}
+
+export const META_MEDIA_LIMITS = {
+  maxImageBytes: 10 * 1024 * 1024, // 10 MB per image (Meta Graph API photo limit)
+  maxVideoBytes: 100 * 1024 * 1024, // 100 MB upload limit in app (Meta supports up to 1GB+)
+  maxMultiPhotoCount: 10,
+  allowedImageMimes: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml'] as const,
+  allowedVideoMimes: ['video/mp4', 'video/quicktime', 'video/x-msvideo', 'video/webm'] as const,
+} as const;
+
+export type EngagementChannel = 'COMMENT' | 'MESSENGER';
+
+export type ConversationOwnershipState =
+  | 'AI_MANAGED'
+  | 'HUMAN_MANAGED'
+  | 'PENDING_HUMAN_REVIEW'
+  | 'PAUSED'
+  | 'RESOLVED';
+
+export type ConversationHandlingMode = 'INHERIT' | 'MANUAL' | 'HYBRID' | 'AUTOMATIC';
+
+export type MessageDeliveryStatus =
+  | 'DRAFT'
+  | 'SENDING'
+  | 'SENT'
+  | 'DELIVERED'
+  | 'READ'
+  | 'FAILED';
+
+export type EngagementSenderType = 'CUSTOMER' | 'AI' | 'HUMAN' | 'EXTERNAL_PAGE';
+
+export type EngagementAIAssistAction =
+  | 'generate_reply'
+  | 'rewrite'
+  | 'improve_tone'
+  | 'shorten'
+  | 'expand'
+  | 'translate'
+  | 'follow_up'
+  | 'summarize'
+  | 'analyze';
+
+export interface EngagementAttachmentDTO {
+  type: 'image' | 'video' | 'audio' | 'file';
+  url: string;
+  mimeType: string;
+  filename?: string;
+  sizeBytes?: number;
+}
+
+export interface EngagementMessageItemDTO {
+  id: string;
+  kind: 'INCOMING' | 'OUTGOING';
+  channel: EngagementChannel;
+  senderType: EngagementSenderType;
+  senderName: string;
+  senderUserId?: string | null;
+  authorMetaId?: string | null;
+  authorAvatarUrl?: string | null;
+  messageText: string;
+  attachments: EngagementAttachmentDTO[];
+  timestamp: string;
+  commentId?: string | null;
+  parentMetaCommentId?: string | null;
+  metaMessageId?: string | null;
+  permalinkUrl?: string | null;
+  replyStatus?: string | null;
+  deliveryStatus?: MessageDeliveryStatus | null;
+  wasAiGenerated?: boolean;
+  wasHumanEdited?: boolean;
+  wasHumanApproved?: boolean;
+  aiAutomationActive?: boolean;
+  intent?: string;
+  sentiment?: string;
+  language?: string;
+  topic?: string;
+  isBuyingIntent?: boolean;
+  requiresHumanEscalation?: boolean;
+  escalationCategory?: string | null;
+  isSpam?: boolean;
+  isHidden?: boolean;
+  isDeleted?: boolean;
+  handledLocally?: boolean;
+  aiSuggestedReply?: string;
+  errorMessage?: string | null;
+  retryCount?: number;
+  deliveredAt?: string | null;
+  readAt?: string | null;
+}
+
+export interface EngagementPageCapabilitiesDTO {
+  canReadComments: boolean;
+  canReplyComments: boolean;
+  canModerateComments: boolean;
+  canReadMessenger: boolean;
+  canSendMessenger: boolean;
+  grantedScopes: string[];
+  missingScopes: string[];
+}
+
+export const META_MESSENGER_LIMITS = {
+  maxAttachmentBytes: 25 * 1024 * 1024, // 25 MB Meta Messenger Send API attachment ceiling
+  allowedImageMimes: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const,
+  allowedVideoMimes: ['video/mp4', 'video/quicktime', 'video/webm'] as const,
+  allowedAudioMimes: ['audio/mpeg', 'audio/mp3', 'audio/ogg', 'audio/wav', 'audio/mp4'] as const,
+  allowedFileMimes: [
+    'application/pdf',
+    'text/plain',
+    'text/csv',
+    'application/zip',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ] as const,
+} as const;

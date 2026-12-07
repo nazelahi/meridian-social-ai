@@ -479,8 +479,9 @@ Source References: ${original.source_references_json}`,
       id, workspace_id, page_id, topic_id, headline, body_text, word_count,
       short_caption, hashtags_json, call_to_action, thumbnail_concept, image_prompt,
       source_references_json, content_category, language, tone, confidence_score,
-      sensitivity_flags_json, requires_approval, approval_reason, lifecycle_status, idempotency_key
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'DRAFT', ?)`
+      sensitivity_flags_json, requires_approval, approval_reason, lifecycle_status, idempotency_key,
+      content_origin
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'DRAFT', ?, 'repurposed')`
   ).run(
     newId,
     params.workspaceId,

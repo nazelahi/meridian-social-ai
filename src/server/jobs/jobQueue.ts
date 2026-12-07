@@ -77,6 +77,7 @@ export function claimNextJob(workerId: string): Record<string, any> | null {
       .prepare(
         `SELECT bj.* FROM background_jobs bj
          WHERE bj.status IN ('PENDING', 'RETRY_PENDING')
+           AND COALESCE(bj.is_paused, 0) = 0
            AND bj.run_after <= ?
            AND (
              bj.page_id IS NULL
@@ -185,9 +186,31 @@ export function retryJob(workspaceId: string, jobId: string): boolean {
   const res = db
     .prepare(
       `UPDATE background_jobs
-       SET status = 'PENDING', attempts = 0, run_after = ?, last_error = NULL, updated_at = datetime('now')
+       SET status = 'PENDING', attempts = 0, run_after = ?, last_error = NULL, is_paused = 0, updated_at = datetime('now')
        WHERE id = ? AND workspace_id = ? AND status IN ('FAILED', 'DEAD_LETTER', 'CANCELLED')`
     )
     .run(nowStr, jobId, workspaceId);
   return res.changes > 0;
+}
+
+export function pauseJobByContentId(workspaceId: string, contentId: string): number {
+  const res = getDb()
+    .prepare(
+      `UPDATE background_jobs
+       SET is_paused = 1, updated_at = datetime('now')
+       WHERE workspace_id = ? AND idempotency_key = ? AND status IN ('PENDING', 'RETRY_PENDING')`
+    )
+    .run(workspaceId, `sched_pub_${contentId}`);
+  return Number(res.changes);
+}
+
+export function resumeJobByContentId(workspaceId: string, contentId: string): number {
+  const res = getDb()
+    .prepare(
+      `UPDATE background_jobs
+       SET is_paused = 0, updated_at = datetime('now')
+       WHERE workspace_id = ? AND idempotency_key = ? AND status IN ('PENDING', 'RETRY_PENDING')`
+    )
+    .run(workspaceId, `sched_pub_${contentId}`);
+  return Number(res.changes);
 }

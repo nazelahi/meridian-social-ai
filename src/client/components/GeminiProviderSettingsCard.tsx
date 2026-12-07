@@ -631,38 +631,57 @@ export const GeminiProviderSettingsCard: React.FC<{
               );
             })()}
 
-            {data.usageSummary.byFeature.length > 0 && (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="text-[var(--text-muted)] border-b border-[var(--border-default)]">
-                    <tr>
-                      <th className="py-2 pr-4 font-medium">Feature / Agent</th>
-                      <th className="py-2 px-3 font-medium">Model</th>
-                      <th className="py-2 px-3 font-medium">Key Scope</th>
-                      <th className="py-2 px-3 text-right font-medium">Requests</th>
-                      <th className="py-2 px-3 text-right font-medium">Tokens</th>
-                      <th className="py-2 pl-3 text-right font-medium">Est. Cost</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--border-subtle)]">
-                    {data.usageSummary.byFeature.map((row, idx) => (
-                      <tr key={idx} className="hover:bg-[var(--bg-hover)]/35">
-                        <td className="py-2 pr-4 font-mono text-[var(--text-primary)]">{row.feature}</td>
-                        <td className="py-2 px-3 font-mono text-[var(--accent-cyan)]">{row.model}</td>
-                        <td className="py-2 px-3 text-[var(--text-secondary)] capitalize">{row.keyScope}</td>
-                        <td className="py-2 px-3 text-right tabular-nums text-[var(--text-secondary)]">{row.calls}</td>
-                        <td className="py-2 px-3 text-right tabular-nums text-[var(--text-secondary)]">
-                          {Number(row.totalTokens || 0).toLocaleString()}
-                        </td>
-                        <td className="py-2 pl-3 text-right tabular-nums font-mono text-[var(--status-success-text)]">
-                          ~${Number(row.estimatedCostUsd || 0).toFixed(4)}
-                        </td>
+            {data.usageSummary.byFeature.length > 0 && (() => {
+              const maxTokens = Math.max(
+                ...data.usageSummary.byFeature.map((r) => Number(r.totalTokens || 0)),
+                1
+              );
+              return (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="text-[var(--text-muted)] border-b border-[var(--border-default)]">
+                      <tr>
+                        <th className="py-2 pr-4 font-medium">Feature / Agent</th>
+                        <th className="py-2 px-3 font-medium">Model</th>
+                        <th className="py-2 px-3 font-medium">Key Scope</th>
+                        <th className="py-2 px-3 font-medium w-40">Token Share</th>
+                        <th className="py-2 px-3 text-right font-medium">Requests</th>
+                        <th className="py-2 px-3 text-right font-medium">Tokens</th>
+                        <th className="py-2 pl-3 text-right font-medium">Est. Cost</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {data.usageSummary.byFeature.map((row, idx) => {
+                        const tok = Number(row.totalTokens || 0);
+                        const barPct = Math.max(tok > 0 ? 4 : 0, (tok / maxTokens) * 100);
+                        return (
+                          <tr key={idx} className="hover:bg-[var(--bg-hover)]/35">
+                            <td className="py-2 pr-4 font-mono text-[var(--text-primary)]">{row.feature}</td>
+                            <td className="py-2 px-3 font-mono text-[var(--accent-cyan)]">{row.model}</td>
+                            <td className="py-2 px-3 text-[var(--text-secondary)] capitalize">{row.keyScope}</td>
+                            <td className="py-2 px-3">
+                              <div className="h-1.5 w-full rounded-sm bg-[var(--bg-card)] overflow-hidden">
+                                <div
+                                  className="h-full rounded-sm bg-[var(--accent-cyan)]"
+                                  style={{ width: `${barPct}%` }}
+                                />
+                              </div>
+                            </td>
+                            <td className="py-2 px-3 text-right tabular-nums text-[var(--text-secondary)]">{row.calls}</td>
+                            <td className="py-2 px-3 text-right tabular-nums text-[var(--text-secondary)]">
+                              {tok.toLocaleString()}
+                            </td>
+                            <td className="py-2 pl-3 text-right tabular-nums font-mono text-[var(--status-success-text)]">
+                              ~${Number(row.estimatedCostUsd || 0).toFixed(4)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

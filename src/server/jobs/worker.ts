@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { getDb } from '../db/database.ts';
 import { aiOrchestrator } from '../ai/orchestrator.ts';
-import { checkConnectionsExpiry, publishPostToMeta, syncPageMessengerFallback } from '../meta/metaClient.ts';
+import { checkConnectionsExpiry, publishPostToMeta, publishPostToTargetPages, syncPageMessengerFallback } from '../meta/metaClient.ts';
 import { claimNextJob, completeJob, enqueueJob, failJob } from './jobQueue.ts';
 import { checkDuplicateContent } from '../services/duplicateDetection.ts';
 import { generateWeeklyCalendar, buildAudienceSnapshot } from '../ai/calendarAndAudience.ts';
@@ -116,10 +116,23 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
 
     case 'PUBLISHING_SCHEDULER': {
       if (!job.page_id || !payload.contentId) throw new Error('page_id and contentId required');
+      const contentId = String(payload.contentId);
+      const targetCount = (
+        db
+          .prepare('SELECT COUNT(*) as c FROM content_page_targets WHERE content_id = ? AND workspace_id = ?')
+          .get(contentId, job.workspace_id) as { c: number }
+      ).c;
+      if (targetCount > 1) {
+        return publishPostToTargetPages({
+          workspaceId: job.workspace_id,
+          contentId,
+          actorUserId: triggeredByUserId,
+        });
+      }
       return publishPostToMeta({
         workspaceId: job.workspace_id,
         pageId: job.page_id,
-        contentId: String(payload.contentId),
+        contentId,
       });
     }
 
@@ -129,43 +142,137 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
     }
 
     case 'WEBHOOK_PROCESSING': {
-      const event = db
-        .prepare('SELECT * FROM webhook_events WHERE id = ?')
-        .get(payload.webhookEventId) as Record<string, any> | undefined;
-      if (!event) return { skipped: true, reason: 'Webhook event not found' };
-
-      const parsed = parseJsonSafe<{ entry?: Array<Record<string, any>> }>(event.payload_json, {});
+      let parsed: { entry?: Array<Record<string, any>> } = {};
+      if (payload.webhookEventId) {
+        const event = db
+          .prepare('SELECT * FROM webhook_events WHERE id = ?')
+          .get(String(payload.webhookEventId)) as Record<string, any> | undefined;
+        if (!event) return { skipped: true, reason: 'Webhook event not found' };
+        parsed = parseJsonSafe<{ entry?: Array<Record<string, any>> }>(event.payload_json, {});
+      } else if (payload.entry && Array.isArray(payload.entry)) {
+        parsed = payload as { entry?: Array<Record<string, any>> };
+      } else {
+        return { skipped: true, reason: 'No webhook event ID or entry payload' };
+      }
       let commentsQueued = 0;
       let messagesQueued = 0;
 
       for (const entry of parsed.entry ?? []) {
-        // Messenger Platform events (entry.messaging) — DM text messages
+        const page = db
+          .prepare('SELECT id, workspace_id, meta_page_id, page_name FROM facebook_pages WHERE meta_page_id = ? LIMIT 1')
+          .get(entry.id) as { id: string; workspace_id: string; meta_page_id: string; page_name: string } | undefined;
+        if (!page) continue;
+
+        // Messenger Platform events (entry.messaging)
         for (const msg of entry.messaging ?? []) {
-          if (msg?.message?.is_echo || !msg?.message?.text || !msg?.sender?.id) continue;
-          const page = db
-            .prepare('SELECT id, workspace_id, meta_page_id FROM facebook_pages WHERE meta_page_id = ? LIMIT 1')
-            .get(entry.id) as { id: string; workspace_id: string; meta_page_id: string } | undefined;
-          if (!page) continue;
+          // 1. Real Meta Delivery Receipts
+          if (msg?.delivery?.mids && Array.isArray(msg.delivery.mids)) {
+            const deliveredAt = new Date(msg.delivery.watermark || msg.timestamp || Date.now()).toISOString();
+            for (const mid of msg.delivery.mids) {
+              db.prepare(
+                `UPDATE engagement_messages
+                 SET delivery_status = CASE WHEN delivery_status = 'READ' THEN 'READ' ELSE 'DELIVERED' END,
+                     delivered_at = COALESCE(delivered_at, ?),
+                     updated_at = datetime('now')
+                 WHERE page_id = ? AND meta_message_id = ?`
+              ).run(deliveredAt, page.id, String(mid));
+            }
+            continue;
+          }
+
+          // 2. Real Meta Read Receipts
+          if (msg?.read?.watermark && msg?.sender?.id) {
+            const readAt = new Date(msg.read.watermark).toISOString();
+            const conv = db
+              .prepare('SELECT id FROM conversations WHERE page_id = ? AND participant_meta_id = ? LIMIT 1')
+              .get(page.id, String(msg.sender.id)) as { id: string } | undefined;
+            if (conv) {
+              db.prepare(
+                `UPDATE engagement_messages
+                 SET delivery_status = 'READ',
+                     delivered_at = COALESCE(delivered_at, ?),
+                     read_at = COALESCE(read_at, ?),
+                     updated_at = datetime('now')
+                 WHERE conversation_id = ? AND channel = 'MESSENGER' AND delivery_status IN ('SENT', 'DELIVERED')
+                   AND COALESCE(sent_at, created_at) <= ?`
+              ).run(readAt, readAt, conv.id, readAt);
+            }
+            continue;
+          }
+
+          // 3. Page Echo (reply sent outside Meridian from Facebook Page Inbox)
+          if (msg?.message?.is_echo && msg?.recipient?.id) {
+            const threadKey = `dm_${page.meta_page_id}_${msg.recipient.id}`;
+            const convRow = db
+              .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
+              .get(page.id, threadKey) as { id: string } | undefined;
+            if (convRow && msg.message?.mid) {
+              const existing = db
+                .prepare('SELECT id FROM engagement_messages WHERE page_id = ? AND meta_message_id = ?')
+                .get(page.id, String(msg.message.mid));
+              if (!existing) {
+                const echoTime = new Date(msg.timestamp || Date.now()).toISOString();
+                db.prepare(
+                  `INSERT OR IGNORE INTO engagement_messages (
+                    id, workspace_id, page_id, conversation_id, channel, sender_type, sender_name,
+                    message_text, delivery_status, meta_message_id, idempotency_key, sent_at, created_at, updated_at
+                  ) VALUES (?, ?, ?, ?, 'MESSENGER', 'EXTERNAL_PAGE', ?, ?, 'SENT', ?, ?, ?, ?, ?)`
+                ).run(
+                  generateId('ems'),
+                  page.workspace_id,
+                  page.id,
+                  convRow.id,
+                  page.page_name,
+                  String(msg.message.text || '[Attachment]'),
+                  String(msg.message.mid),
+                  `echo_${page.id}_${msg.message.mid}`,
+                  echoTime,
+                  echoTime,
+                  echoTime
+                );
+              }
+            }
+            continue;
+          }
+
+          // 4. Customer Incoming Messenger Message (text and/or attachments)
+          if (!msg?.sender?.id || (!msg?.message?.text && !Array.isArray(msg?.message?.attachments))) continue;
+          const rawAtts = Array.isArray(msg.message?.attachments)
+            ? msg.message.attachments
+                .map((a: any) => {
+                  const u = a?.payload?.url;
+                  if (!u) return null;
+                  const t = a.type === 'image' || a.type === 'video' || a.type === 'audio' ? a.type : 'file';
+                  return { type: t, url: String(u), mimeType: 'application/octet-stream' };
+                })
+                .filter(Boolean)
+            : [];
 
           const threadKey = `dm_${msg.recipient?.id ?? page.meta_page_id}_${msg.sender.id}`;
           const convId = generateId('cnv');
+          const msgTime = new Date(msg.timestamp || Date.now()).toISOString();
           db.prepare(
-            `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id, last_message_at)
-             VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-             ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET last_message_at = datetime('now')`
-          ).run(convId, page.workspace_id, page.id, threadKey, 'Messenger User', msg.sender.id);
+            `INSERT INTO conversations (
+              id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id,
+              channel_type, last_message_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'MESSENGER', ?)
+            ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET
+              channel_type = 'MESSENGER',
+              last_message_at = excluded.last_message_at`
+          ).run(convId, page.workspace_id, page.id, threadKey, 'Messenger User', String(msg.sender.id), msgTime);
 
           const convRow = db
-            .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
-            .get(page.id, threadKey) as { id: string };
+            .prepare('SELECT id, ai_paused, handling_mode FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
+            .get(page.id, threadKey) as { id: string; ai_paused: number; handling_mode: string };
 
           const commentId = generateId('cmt');
+          const textBody = String(msg.message?.text || `[${rawAtts[0]?.type || 'attachment'}]`);
           const ins = db
             .prepare(
               `INSERT OR IGNORE INTO comments (
                 id, workspace_id, page_id, conversation_id, meta_comment_id,
-                author_name, author_meta_id, message, channel, needs_reply, received_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DM', 1, ?)`
+                author_name, author_meta_id, message, attachments_json, channel, needs_reply, received_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'DM', 1, ?)`
             )
             .run(
               commentId,
@@ -174,86 +281,148 @@ export async function processSingleJob(job: Record<string, any>): Promise<unknow
               convRow.id,
               `dm_${msg.message.mid}`,
               'Messenger User',
-              msg.sender.id,
-              String(msg.message.text),
-              new Date(msg.timestamp || Date.now()).toISOString()
+              String(msg.sender.id),
+              textBody,
+              JSON.stringify(rawAtts),
+              msgTime
             );
 
           if (ins.changes > 0) {
+            db.prepare('UPDATE conversations SET unread_count = unread_count + 1 WHERE id = ?').run(convRow.id);
             const row = db
               .prepare('SELECT id FROM comments WHERE page_id = ? AND meta_comment_id = ?')
               .get(page.id, `dm_${msg.message.mid}`) as { id: string } | undefined;
             if (row) {
-              enqueueJob({
-                workspaceId: page.workspace_id,
-                pageId: page.id,
-                jobType: 'COMMENT_PROCESSING',
-                payload: { commentId: row.id },
-                idempotencyKey: `cmt_proc_${row.id}`,
-              });
+              if (!convRow.ai_paused && convRow.handling_mode !== 'MANUAL') {
+                enqueueJob({
+                  workspaceId: page.workspace_id,
+                  pageId: page.id,
+                  jobType: 'COMMENT_PROCESSING',
+                  payload: { commentId: row.id },
+                  idempotencyKey: `cmt_proc_${row.id}`,
+                });
+              }
               messagesQueued += 1;
             }
           }
         }
 
+        // Feed Comment Webhook Events (entry.changes)
         for (const change of entry.changes ?? []) {
           if (change.field === 'feed' && change.value?.item === 'comment' && change.value?.comment_id) {
-            const page = db
-              .prepare('SELECT id, workspace_id FROM facebook_pages WHERE meta_page_id = ? LIMIT 1')
-              .get(entry.id) as { id: string; workspace_id: string } | undefined;
-            if (!page) continue;
+            const val = change.value;
+            const metaCommentId = String(val.comment_id);
+            const verb = String(val.verb || 'add').toLowerCase();
 
-            const threadId = String(change.value.parent_id || change.value.post_id || change.value.comment_id);
+            if (verb === 'hide' || verb === 'unhide') {
+              db.prepare('UPDATE comments SET is_hidden = ? WHERE page_id = ? AND meta_comment_id = ?').run(
+                verb === 'hide' ? 1 : 0,
+                page.id,
+                metaCommentId
+              );
+              continue;
+            }
+            if (verb === 'remove' || verb === 'delete') {
+              db.prepare('UPDATE comments SET is_deleted = 1 WHERE page_id = ? AND meta_comment_id = ?').run(
+                page.id,
+                metaCommentId
+              );
+              continue;
+            }
+
+            const threadId = String(val.post_id || val.parent_id || metaCommentId);
+            const fromPage = Boolean(val.from?.id && String(val.from.id) === String(page.meta_page_id));
             const convId = generateId('cnv');
             db.prepare(
-              `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET last_message_at = datetime('now')`
-            ).run(convId, page.workspace_id, page.id, threadId, change.value.from?.name || 'Facebook User');
-
-            const convRow = db
-              .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
-              .get(page.id, threadId) as { id: string };
-
-
-            const commentId = generateId('cmt');
-            db.prepare(
-              `INSERT OR IGNORE INTO comments (
-                id, workspace_id, page_id, conversation_id, meta_comment_id,
-                author_name, author_meta_id, message
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+              `INSERT INTO conversations (
+                id, workspace_id, page_id, meta_thread_id, participant_name, channel_type, related_post_meta_id
+              ) VALUES (?, ?, ?, ?, ?, 'COMMENT', ?)
+              ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET
+                channel_type = 'COMMENT',
+                last_message_at = datetime('now')`
             ).run(
-              commentId,
+              convId,
               page.workspace_id,
               page.id,
-              convRow.id,
-              String(change.value.comment_id),
-              change.value.from?.name || 'Facebook User',
-              change.value.from?.id || null,
-              String(change.value.message || '')
+              threadId,
+              fromPage ? 'Facebook User' : val.from?.name || 'Facebook User',
+              val.post_id ? String(val.post_id) : null
             );
+
+            const convRow = db
+              .prepare('SELECT id, ai_paused, handling_mode FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
+              .get(page.id, threadId) as { id: string; ai_paused: number; handling_mode: string };
+
+            if (fromPage) {
+              db.prepare(
+                `INSERT OR IGNORE INTO engagement_messages (
+                  id, workspace_id, page_id, conversation_id, channel, sender_type, sender_name,
+                  message_text, delivery_status, meta_message_id, idempotency_key, sent_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'COMMENT', 'EXTERNAL_PAGE', ?, ?, 'SENT', ?, ?, datetime('now'), datetime('now'), datetime('now'))`
+              ).run(
+                generateId('ems'),
+                page.workspace_id,
+                page.id,
+                convRow.id,
+                page.page_name,
+                String(val.message || ''),
+                metaCommentId,
+                `ext_whk_${page.id}_${metaCommentId}`
+              );
+              continue;
+            }
+
+            const commentId = generateId('cmt');
+            const ins = db
+              .prepare(
+                `INSERT OR IGNORE INTO comments (
+                  id, workspace_id, page_id, conversation_id, meta_comment_id, parent_meta_comment_id,
+                  author_name, author_meta_id, message, post_meta_id, permalink_url, channel
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMMENT')`
+              )
+              .run(
+                commentId,
+                page.workspace_id,
+                page.id,
+                convRow.id,
+                metaCommentId,
+                val.parent_id && String(val.parent_id) !== String(val.post_id) ? String(val.parent_id) : null,
+                val.from?.name || 'Facebook User',
+                val.from?.id || null,
+                String(val.message || ''),
+                val.post_id ? String(val.post_id) : null,
+                val.permalink_url ? String(val.permalink_url) : null
+              );
 
             const inserted = db
               .prepare('SELECT id FROM comments WHERE page_id = ? AND meta_comment_id = ?')
-              .get(page.id, String(change.value.comment_id)) as { id: string } | undefined;
+              .get(page.id, metaCommentId) as { id: string } | undefined;
 
-            if (inserted) {
-              enqueueJob({
-                workspaceId: page.workspace_id,
-                pageId: page.id,
-                jobType: 'COMMENT_PROCESSING',
-                payload: { commentId: inserted.id },
-                idempotencyKey: `cmt_proc_${inserted.id}`,
-              });
+            if (ins.changes > 0) {
+              db.prepare('UPDATE conversations SET unread_count = unread_count + 1 WHERE id = ?').run(convRow.id);
+            }
+
+            if (inserted && ins.changes > 0) {
+              if (!convRow.ai_paused && convRow.handling_mode !== 'MANUAL') {
+                enqueueJob({
+                  workspaceId: page.workspace_id,
+                  pageId: page.id,
+                  jobType: 'COMMENT_PROCESSING',
+                  payload: { commentId: inserted.id },
+                  idempotencyKey: `cmt_proc_${inserted.id}`,
+                });
+              }
               commentsQueued += 1;
             }
           }
         }
       }
 
-      db.prepare("UPDATE webhook_events SET status = 'PROCESSED', processed_at = datetime('now') WHERE id = ?").run(
-        event.id
-      );
+      if (payload.webhookEventId) {
+        db.prepare("UPDATE webhook_events SET status = 'PROCESSED', processed_at = datetime('now') WHERE id = ?").run(
+          String(payload.webhookEventId)
+        );
+      }
       return { commentsQueued, messagesQueued };
     }
 
@@ -382,8 +551,11 @@ export function runSchedulerTick(): void {
   const duePosts = db
     .prepare(
       `SELECT id, workspace_id, page_id, headline, body_text, hashtags_json, scheduled_for FROM generated_content
-       WHERE (lifecycle_status = 'AUTO_APPROVED')
-          OR (lifecycle_status = 'SCHEDULED' AND scheduled_for IS NOT NULL AND scheduled_for <= ?)`
+       WHERE COALESCE(is_paused, 0) = 0
+         AND (
+           (lifecycle_status = 'AUTO_APPROVED')
+           OR (lifecycle_status = 'SCHEDULED' AND scheduled_for IS NOT NULL AND scheduled_for <= ?)
+         )`
     )
     .all(nowIso) as Array<{ id: string; workspace_id: string; page_id: string; headline: string; body_text: string; hashtags_json: string; scheduled_for: string | null }>;
 
@@ -530,9 +702,49 @@ export function runSchedulerTick(): void {
   }
 }
 
+export function recoverInterruptedPublishingJobs(): number {
+  const db = getDb();
+  const res = db
+    .prepare(
+      `UPDATE generated_content
+       SET lifecycle_status = 'RETRY_PENDING', updated_at = datetime('now')
+       WHERE lifecycle_status = 'PUBLISHING'
+         AND NOT EXISTS (
+           SELECT 1 FROM published_posts pp
+           WHERE pp.content_id = generated_content.id AND pp.status = 'PUBLISHED'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM background_jobs bj
+           WHERE bj.idempotency_key = ('sched_pub_' || generated_content.id)
+             AND bj.status = 'RUNNING'
+         )`
+    )
+    .run();
+
+  db.prepare(
+    `UPDATE content_page_targets
+     SET status = 'PENDING', updated_at = datetime('now')
+     WHERE status = 'PUBLISHING'
+       AND NOT EXISTS (
+         SELECT 1 FROM published_posts pp
+         WHERE pp.content_id = content_page_targets.content_id
+           AND pp.page_id = content_page_targets.page_id
+           AND pp.status = 'PUBLISHED'
+       )`
+  ).run();
+
+  return Number(res.changes);
+}
+
 export function startBackgroundWorker(): void {
   if (pollTimer) return;
   isShuttingDown = false;
+
+  try {
+    recoverInterruptedPublishingJobs();
+  } catch {
+    // non-fatal during startup
+  }
 
   pollTimer = setInterval(() => {
     void runWorkerTick();

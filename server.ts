@@ -124,10 +124,29 @@ export async function createAppServer() {
   // Capture raw body buffer for Meta X-Hub-Signature-256 verification
   app.use(
     express.json({
-      limit: '8mb',
+      limit: '16mb',
       verify: (req, _res, buf) => {
         (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
       },
+    })
+  );
+
+  // Raw binary media upload parser for images, videos, and Messenger attachments up to 105MB
+  app.use(
+    '/api/media/upload-binary',
+    express.raw({
+      limit: '105mb',
+      type: [
+        'image/*',
+        'video/*',
+        'audio/*',
+        'application/pdf',
+        'text/plain',
+        'text/csv',
+        'application/zip',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/octet-stream',
+      ],
     })
   );
 
@@ -140,7 +159,6 @@ export async function createAppServer() {
   registerMetaCallbackRoutes(app);
 
   // Confined media serving route for generated thumbnails & uploaded brand assets
-  const mediaRoot = MEDIA_DIR;
   ensureMediaDir();
   app.get('/api/media/:filename', (req, res) => {
     const mediaPath = resolveMediaPath(String(req.params.filename || ''));
@@ -148,9 +166,12 @@ export async function createAppServer() {
       res.status(404).json({ error: 'Media asset not found' });
       return;
     }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     if (mediaPath.endsWith('.svg')) {
       res.setHeader('Content-Type', 'image/svg+xml');
       res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:");
+    } else if (/\.(pdf|txt|csv|zip|docx)$/i.test(mediaPath)) {
+      res.setHeader('Content-Disposition', `attachment; filename="${path.basename(mediaPath)}"`);
     }
     res.sendFile(mediaPath);
   });
@@ -167,7 +188,10 @@ export async function createAppServer() {
     });
   } else {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -176,9 +200,31 @@ export async function createAppServer() {
   return app;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+function resolveServerPort(): number {
+  const portArgIdx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
+  if (portArgIdx !== -1 && process.argv[portArgIdx + 1]) {
+    const val = Number(process.argv[portArgIdx + 1]);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  if (process.env.DEFAULT_APP_PORT) {
+    const val = Number(process.env.DEFAULT_APP_PORT);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  if (process.env.PORT && process.env.PORT !== '8080') {
+    const val = Number(process.env.PORT);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  return 3000;
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  (path.resolve(process.argv[1]) === path.resolve(import.meta.filename || '') ||
+    process.argv[1].endsWith('server.ts') ||
+    process.argv[1].endsWith('server.js'));
+
 if (isMain) {
-  const port = Number(process.env.PORT || 3000);
+  const port = resolveServerPort();
   createAppServer()
     .then((app) => {
       const server = app.listen(port, '0.0.0.0', () => {

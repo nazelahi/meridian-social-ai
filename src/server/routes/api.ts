@@ -13,12 +13,31 @@ import {
   requireRole,
 } from '../middleware/auth.ts';
 import { logAuditEvent, parseJsonSafe } from '../middleware/security.ts';
-import { MEDIA_DIR, ensureMediaDir } from '../mediaStore.ts';
+import { MEDIA_DIR, deleteStoredMediaIfUnreferenced, ensureMediaDir, validateAndSaveMessengerAttachment, validateAndSaveUploadedMedia } from '../mediaStore.ts';
 import { aiOrchestrator } from '../ai/orchestrator.ts';
-import { countWords } from '../ai/agents/contentAgent.ts';
+import { countWords, runWritingAssistAgent } from '../ai/agents/contentAgent.ts';
 import { generateWeeklyCalendar, buildAudienceSnapshot } from '../ai/calendarAndAudience.ts';
 import { createBackup, listBackups, verifyBackup, restoreBackup, maybeAutoBackup } from '../services/backupService.ts';
 import { recordActivity, markActivityRead, markAllActivitiesRead, dismissActivity } from '../services/activityService.ts';
+import {
+  deleteEngagementComment,
+  emitEngagementAlert,
+  getConversationDetail,
+  hideOrUnhideEngagementComment,
+  InboxFilterBucket,
+  listEngagementConversations,
+  markCommentHandledLocally,
+  markConversationRead,
+  pauseConversationAI,
+  resolveOrReopenConversation,
+  resumeConversationAI,
+  retryFailedEngagementMessage,
+  runManualAIAssist,
+  sendManualEngagementReply,
+  setConversationHandlingMode,
+  takeOverConversation,
+  upsertLeadFromConversation,
+} from '../services/engagementService.ts';
 import { generateDailyBriefing, listBriefings } from '../ai/dailyBriefing.ts';
 import { buildGrowthForecast, listGrowthForecasts } from '../ai/growthPredictor.ts';
 import { addListeningKeyword, removeListeningKeyword, listListeningKeywords, listListeningHits, runSocialListeningScan } from '../ai/socialListening.ts';
@@ -35,12 +54,29 @@ import {
   listWorkspaceMetaConnections,
   MetaOAuthError,
   publishPostToMeta,
+  publishPostToTargetPages,
   refreshLivePageMetadataAndPermissions,
   sendMessengerReply,
   summarizeScopeCoverage,
   syncLivePageInsights,
+  syncPageCommentsFallback,
+  syncPageMessengerFallback,
 } from '../meta/metaClient.ts';
 import { cancelJob, enqueueJob, retryJob } from '../jobs/jobQueue.ts';
+import {
+  cancelUnifiedContent,
+  createCustomPost,
+  deleteDraftContent,
+  duplicateContentAsDraft,
+  getUnifiedContentById,
+  listUnifiedContent,
+  pauseScheduledContent,
+  requestContentEdits,
+  resumeScheduledContent,
+  scheduleUnifiedContent,
+  submitForApproval,
+  updateUnifiedContent,
+} from '../services/contentService.ts';
 import { runWorkerTick } from '../jobs/worker.ts';
 import { encryptSecret, generateId, hashPassword, validateExternalUrl } from '../security/crypto.ts';
 import { LEAD_CATEGORIES, META_PERMISSION_SPECS, WorkspaceRole } from '../../shared/types.ts';
@@ -296,7 +332,9 @@ export function createApiRouter() {
     const upcomingSchedule = db
       .prepare(
         `SELECT gc.id, gc.scheduled_for as scheduled_at, gc.content_category, gc.requires_approval,
-                gc.lifecycle_status, gc.headline, fp.page_name, fp.id as page_id
+                gc.lifecycle_status, gc.headline, COALESCE(gc.content_origin, 'ai_generated') as content_origin,
+                COALESCE(gc.post_format, 'text') as post_format, COALESCE(gc.schedule_timezone, 'UTC') as schedule_timezone,
+                COALESCE(gc.is_paused, 0) as is_paused, fp.page_name, fp.id as page_id
          FROM generated_content gc
          JOIN facebook_pages fp ON fp.id = gc.page_id
          WHERE gc.workspace_id = ? AND gc.scheduled_for IS NOT NULL AND gc.scheduled_for > datetime('now')
@@ -304,6 +342,45 @@ export function createApiRouter() {
          ORDER BY gc.scheduled_for ASC LIMIT 8`
       )
       .all(wid);
+
+    const publishingActivity = {
+      customPostsCount: (
+        db
+          .prepare("SELECT COUNT(*) as c FROM generated_content WHERE workspace_id = ? AND content_origin = 'custom'")
+          .get(wid) as { c: number }
+      ).c,
+      aiPostsCount: (
+        db
+          .prepare("SELECT COUNT(*) as c FROM generated_content WHERE workspace_id = ? AND COALESCE(content_origin, 'ai_generated') = 'ai_generated'")
+          .get(wid) as { c: number }
+      ).c,
+      draftsCount: (
+        db
+          .prepare("SELECT COUNT(*) as c FROM generated_content WHERE workspace_id = ? AND lifecycle_status = 'DRAFT'")
+          .get(wid) as { c: number }
+      ).c,
+      scheduledCount: (
+        db
+          .prepare("SELECT COUNT(*) as c FROM generated_content WHERE workspace_id = ? AND lifecycle_status = 'SCHEDULED'")
+          .get(wid) as { c: number }
+      ).c,
+      failedCount: (
+        db
+          .prepare("SELECT COUNT(*) as c FROM generated_content WHERE workspace_id = ? AND lifecycle_status = 'FAILED'")
+          .get(wid) as { c: number }
+      ).c,
+      recentPosts: db
+        .prepare(
+          `SELECT gc.id, gc.headline, COALESCE(gc.content_origin, 'ai_generated') as content_origin,
+                  COALESCE(gc.post_format, 'text') as post_format, gc.lifecycle_status,
+                  gc.scheduled_for, gc.created_at, fp.page_name, fp.id as page_id
+           FROM generated_content gc
+           JOIN facebook_pages fp ON fp.id = gc.page_id
+           WHERE gc.workspace_id = ?
+           ORDER BY gc.created_at DESC LIMIT 6`
+        )
+        .all(wid),
+    };
 
     // Detailed action items — unified work queue
     const pendingComments = db
@@ -400,6 +477,7 @@ export function createApiRouter() {
       escalatedConversations,
       topPosts,
       upcomingSchedule,
+      publishingActivity,
       actionItems: {
         pendingComments: pendingComments.count,
         newLeads: newLeadsCount.count,
@@ -1003,34 +1081,112 @@ export function createApiRouter() {
 
   // ---- CONTENT STUDIO & MEDIA PIPELINE ----
   router.get('/content', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const pageId = req.query.pageId ? String(req.query.pageId) : null;
-    const status = req.query.status ? String(req.query.status) : null;
-
-    let sql = `
-      SELECT gc.*, fp.page_name,
-             cfi.max_similarity_score, cfi.freshness_warning,
-             (SELECT gm.media_url FROM generated_media gm WHERE gm.content_id = gc.id AND gm.is_selected = 1 ORDER BY gm.created_at DESC LIMIT 1) as media_url,
-             (SELECT gm.aspect_ratio FROM generated_media gm WHERE gm.content_id = gc.id AND gm.is_selected = 1 ORDER BY gm.created_at DESC LIMIT 1) as media_aspect_ratio,
-             (SELECT gm.provider FROM generated_media gm WHERE gm.content_id = gc.id AND gm.is_selected = 1 ORDER BY gm.created_at DESC LIMIT 1) as media_provider
-      FROM generated_content gc
-      JOIN facebook_pages fp ON fp.id = gc.page_id
-      LEFT JOIN content_freshness_index cfi ON cfi.content_id = gc.id
-      WHERE gc.workspace_id = ?
-    `;
-    const args: Array<string> = [req.auth!.workspaceId];
-    if (pageId) {
-      sql += ' AND gc.page_id = ?';
-      args.push(pageId);
+    try {
+      const items = listUnifiedContent({
+        workspaceId: req.auth!.workspaceId,
+        origin: req.query.origin ? String(req.query.origin) : null,
+        status: req.query.status ? String(req.query.status) : null,
+        pageId: req.query.pageId ? String(req.query.pageId) : null,
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : null,
+        toDate: req.query.toDate ? String(req.query.toDate) : null,
+        mediaType: req.query.mediaType ? String(req.query.mediaType) : null,
+        search: req.query.search ? String(req.query.search) : null,
+        sort: req.query.sort ? String(req.query.sort) : null,
+        limit: req.query.limit ? Number(req.query.limit) : 120,
+      });
+      res.json({ items });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
     }
-    if (status) {
-      sql += ' AND gc.lifecycle_status = ?';
-      args.push(status);
-    }
-    sql += ' ORDER BY gc.created_at DESC LIMIT 100';
+  });
 
-    const items = db.prepare(sql).all(...args);
-    res.json({ items });
+  router.get('/content/:contentId', (req: AuthedRequest, res) => {
+    const item = getUnifiedContentById(req.auth!.workspaceId, String(req.params.contentId));
+    if (!item) {
+      res.status(404).json({ error: 'Content item not found' });
+      return;
+    }
+    res.json({ item });
+  });
+
+  router.post('/content/custom', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const requestedAction = String(body.action || 'draft');
+      const isPublishNow = requestedAction === 'publish_now';
+      const created = createCustomPost({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        pageId: body.pageId ? String(body.pageId) : null,
+        pageIds: Array.isArray(body.pageIds) ? body.pageIds.map(String) : undefined,
+        headline: body.headline,
+        bodyText: body.bodyText,
+        shortCaption: body.shortCaption,
+        hashtags: Array.isArray(body.hashtags) ? body.hashtags.map(String) : undefined,
+        callToAction: body.callToAction,
+        linkUrl: body.linkUrl,
+        contentCategory: body.contentCategory,
+        language: body.language,
+        tone: body.tone,
+        attachments: Array.isArray(body.attachments) ? body.attachments : undefined,
+        pageOverrides: body.pageOverrides,
+        action: isPublishNow
+          ? 'ready'
+          : (requestedAction as 'draft' | 'schedule' | 'submit_approval' | 'ready'),
+        scheduledFor: body.scheduledFor ?? null,
+        timezone: body.timezone ?? null,
+        allowCrossPageDuplicate: Boolean(body.allowCrossPageDuplicate),
+        allowDuplicate: Boolean(body.allowDuplicate),
+      });
+
+      if (isPublishNow) {
+        const publishResult = await publishPostToTargetPages({
+          workspaceId: req.auth!.workspaceId,
+          contentId: created.content.id,
+          actorUserId: req.auth!.userId,
+          allowCrossPageDuplicate: Boolean(body.allowCrossPageDuplicate),
+          allowDuplicate: Boolean(body.allowDuplicate),
+        });
+        const refreshed = getUnifiedContentById(req.auth!.workspaceId, created.content.id);
+        if (publishResult.succeededCount === 0 && publishResult.results[0]?.error) {
+          res.status(400).json({
+            error: publishResult.results[0].error,
+            content: refreshed,
+            publishResult,
+          });
+          return;
+        }
+        res.status(201).json({
+          content: refreshed,
+          duplicateWarning: created.duplicateWarning,
+          publishResult,
+        });
+        return;
+      }
+
+      res.status(201).json(created);
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/content/assist-writing', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const { pageId, action, text, headline, targetLanguage } = req.body ?? {};
+      const page = assertPageInWorkspace(req.auth!.workspaceId, String(pageId));
+      const suggestion = await runWritingAssistAgent({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        pageId: page.id,
+        action: String(action || 'improve') as any,
+        text: String(text || ''),
+        headline: headline ? String(headline) : undefined,
+        targetLanguage: targetLanguage ? String(targetLanguage) : undefined,
+      });
+      res.json(suggestion);
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
   });
 
   router.post('/content/generate', requireRole('editor'), async (req: AuthedRequest, res) => {
@@ -1081,75 +1237,58 @@ export function createApiRouter() {
 
   router.patch('/content/:contentId', requireRole('editor'), (req: AuthedRequest, res) => {
     try {
-      const db = getDb();
-      const content = db
-        .prepare('SELECT * FROM generated_content WHERE id = ? AND workspace_id = ?')
-        .get(String(req.params.contentId), req.auth!.workspaceId) as Record<string, any> | undefined;
-      if (!content) {
-        res.status(404).json({ error: 'Content item not found' });
-        return;
-      }
-
-      const { headline, bodyText, shortCaption, hashtags, callToAction, scheduledFor, contentCategory } = req.body ?? {};
-      const nextBody = bodyText !== undefined ? String(bodyText) : content.body_text;
-      const wordCount = countWords(nextBody);
-
-      db.prepare(
-        `UPDATE generated_content SET
-          headline = COALESCE(?, headline),
-          body_text = ?,
-          word_count = ?,
-          short_caption = COALESCE(?, short_caption),
-          hashtags_json = COALESCE(?, hashtags_json),
-          call_to_action = COALESCE(?, call_to_action),
-          content_category = COALESCE(?, content_category),
-          scheduled_for = COALESCE(?, scheduled_for),
-          updated_at = datetime('now')
-         WHERE id = ? AND workspace_id = ?`
-      ).run(
-        headline ?? null,
-        nextBody,
-        wordCount,
-        shortCaption ?? null,
-        Array.isArray(hashtags) ? JSON.stringify(hashtags) : null,
-        callToAction ?? null,
-        contentCategory ?? null,
-        scheduledFor ?? null,
-        content.id,
-        req.auth!.workspaceId
-      );
-
-
-      db.prepare(
-        `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
-         VALUES (?, ?, ?, ?, 'EDITED', 'Edited in studio/approval queue')`
-      ).run(generateId('apr'), req.auth!.workspaceId, content.id, req.auth!.userId);
-
-      checkAndIndexContentFreshness({
+      const body = req.body ?? {};
+      const updated = updateUnifiedContent({
         workspaceId: req.auth!.workspaceId,
-        pageId: content.page_id,
-        contentId: content.id,
-        headline: headline ?? content.headline,
-        bodyText: nextBody,
-        hashtags: Array.isArray(hashtags) ? hashtags : parseJsonSafe<string[]>(content.hashtags_json, []),
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+        headline: body.headline,
+        bodyText: body.bodyText,
+        shortCaption: body.shortCaption,
+        hashtags: Array.isArray(body.hashtags) ? body.hashtags.map(String) : undefined,
+        callToAction: body.callToAction,
+        linkUrl: body.linkUrl,
+        contentCategory: body.contentCategory,
+        language: body.language,
+        tone: body.tone,
+        scheduledFor: body.scheduledFor,
+        timezone: body.timezone,
+        pageIds: Array.isArray(body.pageIds) ? body.pageIds.map(String) : undefined,
+        pageOverrides: body.pageOverrides,
+        attachments: Array.isArray(body.attachments) ? body.attachments : undefined,
+        isAutosave: Boolean(body.isAutosave),
       });
-
-      if (bodyText !== undefined && bodyText !== content.body_text) {
-        recordLearningFeedback({
-          workspaceId: req.auth!.workspaceId,
-          pageId: content.page_id,
-          feedbackType: 'POST_EDIT',
-          referenceId: content.id,
-          actorUserId: req.auth!.userId,
-          originalExcerpt: String(content.body_text || '').slice(0, 220),
-          correctedExcerpt: nextBody.slice(0, 220),
-          extractedPreference: `Operator refined ${content.content_category} post phrasing (${countWords(nextBody)} words).`,
-        });
-      }
-
-      res.json({ updated: true, wordCount });
+      res.json({ updated: true, wordCount: updated.word_count, item: updated });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      const status = String(err?.message || '').includes('not found') ? 404 : 400;
+      res.status(status).json({ error: err.message });
+    }
+  });
+
+  router.delete('/content/:contentId', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const result = deleteDraftContent({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Delete failed';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  router.post('/content/:contentId/duplicate', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const item = duplicateContentAsDraft({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+      });
+      res.status(201).json({ item });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
     }
   });
 
@@ -1182,41 +1321,141 @@ export function createApiRouter() {
 
   router.post('/media/upload', requireRole('editor'), (req: AuthedRequest, res) => {
     try {
-      const { title, mimeType, base64Data, pageId } = req.body ?? {};
-      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']);
-      if (!allowedMimes.has(String(mimeType))) {
-        res.status(400).json({ error: 'Unsupported image MIME type. Allowed: PNG, JPEG, WEBP, SVG.' });
-        return;
+      const { title, mimeType, base64Data, pageId, filename } = req.body ?? {};
+      if (pageId) {
+        assertPageInWorkspace(req.auth!.workspaceId, String(pageId));
       }
       const raw = String(base64Data || '').replace(/^data:[^;]+;base64,/, '');
       const buf = Buffer.from(raw, 'base64');
-      if (buf.length === 0 || buf.length > 5 * 1024 * 1024) {
-        res.status(400).json({ error: 'Image must be between 1 byte and 5 MB' });
-        return;
-      }
-
-      const extMap: Record<string, string> = {
-        'image/png': 'png',
-        'image/jpeg': 'jpg',
-        'image/webp': 'webp',
-        'image/svg+xml': 'svg',
-      };
-      const ext = extMap[String(mimeType)];
-      ensureMediaDir();
-      const filename = `upload_${generateId()}.${ext}`;
-      fs.writeFileSync(path.join(MEDIA_DIR, filename), buf);
+      const saved = validateAndSaveUploadedMedia({
+        buffer: buf,
+        mimeType: String(mimeType || ''),
+        originalFilename: filename ? String(filename) : title ? String(title) : undefined,
+      });
 
       const db = getDb();
       const assetId = generateId('ast');
-      const fileUrl = `/api/media/${filename}`;
       db.prepare(
         `INSERT INTO brand_assets (id, workspace_id, page_id, title, asset_type, mime_type, file_url)
          VALUES (?, ?, ?, ?, 'UPLOAD', ?, ?)`
-      ).run(assetId, req.auth!.workspaceId, pageId || null, String(title || filename), String(mimeType), fileUrl);
+      ).run(
+        assetId,
+        req.auth!.workspaceId,
+        pageId || null,
+        String(title || filename || saved.filename),
+        saved.mimeType,
+        saved.fileUrl
+      );
 
-      res.status(201).json({ id: assetId, fileUrl });
+      res.status(201).json({
+        id: assetId,
+        fileUrl: saved.fileUrl,
+        mimeType: saved.mimeType,
+        mediaType: saved.mediaType,
+        fileSizeBytes: saved.fileSizeBytes,
+        originalFilename: String(filename || title || saved.filename),
+      });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
+    }
+  });
+
+  router.post('/media/upload-binary', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const mimeType = String(req.headers['x-media-mime'] || req.headers['content-type'] || '');
+      const uploadScope = String(req.headers['x-upload-scope'] || 'post').toLowerCase();
+      const rawName = String(req.headers['x-media-filename'] || '');
+      let originalFilename = 'upload';
+      if (rawName) {
+        try {
+          originalFilename = decodeURIComponent(rawName);
+        } catch {
+          originalFilename = rawName;
+        }
+      }
+      const pageId = req.headers['x-page-id'] ? String(req.headers['x-page-id']) : null;
+      if (pageId) {
+        assertPageInWorkspace(req.auth!.workspaceId, pageId);
+      }
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
+
+      if (uploadScope === 'messenger') {
+        const savedAtt = validateAndSaveMessengerAttachment({
+          buffer: buf,
+          mimeType,
+          originalFilename,
+        });
+        const assetId = generateId('ast');
+        getDb()
+          .prepare(
+            `INSERT INTO brand_assets (id, workspace_id, page_id, title, asset_type, mime_type, file_url)
+             VALUES (?, ?, ?, ?, 'UPLOAD', ?, ?)`
+          )
+          .run(assetId, req.auth!.workspaceId, pageId, originalFilename || savedAtt.filename, savedAtt.mimeType, savedAtt.fileUrl);
+
+        res.status(201).json({
+          id: assetId,
+          fileUrl: savedAtt.fileUrl,
+          mimeType: savedAtt.mimeType,
+          mediaType: savedAtt.attachmentType,
+          fileSizeBytes: savedAtt.fileSizeBytes,
+          originalFilename: originalFilename || savedAtt.filename,
+        });
+        return;
+      }
+
+      const saved = validateAndSaveUploadedMedia({
+        buffer: buf,
+        mimeType,
+        originalFilename,
+      });
+
+      const db = getDb();
+      const assetId = generateId('ast');
+      db.prepare(
+        `INSERT INTO brand_assets (id, workspace_id, page_id, title, asset_type, mime_type, file_url)
+         VALUES (?, ?, ?, ?, 'UPLOAD', ?, ?)`
+      ).run(
+        assetId,
+        req.auth!.workspaceId,
+        pageId,
+        originalFilename || saved.filename,
+        saved.mimeType,
+        saved.fileUrl
+      );
+
+      res.status(201).json({
+        id: assetId,
+        fileUrl: saved.fileUrl,
+        mimeType: saved.mimeType,
+        mediaType: saved.mediaType,
+        fileSizeBytes: saved.fileSizeBytes,
+        originalFilename: originalFilename || saved.filename,
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Binary media upload failed' });
+    }
+  });
+
+  router.delete('/media/:assetId', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const asset = db
+        .prepare('SELECT id, file_url FROM brand_assets WHERE id = ? AND workspace_id = ?')
+        .get(String(req.params.assetId), req.auth!.workspaceId) as { id: string; file_url: string } | undefined;
+      if (!asset) {
+        res.status(404).json({ error: 'Media asset not found' });
+        return;
+      }
+      db.prepare('DELETE FROM brand_assets WHERE id = ? AND workspace_id = ?').run(asset.id, req.auth!.workspaceId);
+      deleteStoredMediaIfUnreferenced(asset.file_url, (url) => {
+        const ref = db.prepare('SELECT 1 FROM generated_media WHERE media_url = ? LIMIT 1').get(url);
+        const brandRef = db.prepare('SELECT 1 FROM brand_assets WHERE file_url = ? LIMIT 1').get(url);
+        return Boolean(ref || brandRef);
+      });
+      res.json({ deleted: true });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
     }
   });
 
@@ -1232,58 +1471,125 @@ export function createApiRouter() {
     }
     const approvals = db
       .prepare(
-        `SELECT ca.id, ca.decision, ca.notes, ca.created_at, u.full_name as reviewer_name
+        `SELECT ca.id, ca.decision, ca.action_type, ca.notes, ca.decided_at as created_at, ca.decided_at,
+                u.full_name as reviewer_name
          FROM content_approvals ca
          LEFT JOIN users u ON u.id = ca.reviewer_user_id
          WHERE ca.content_id = ? AND ca.workspace_id = ?
-         ORDER BY ca.created_at ASC`
+         ORDER BY ca.decided_at ASC`
       )
       .all(String(req.params.contentId), req.auth!.workspaceId);
     res.json({ approvals });
   });
 
-  router.post('/content/:contentId/approve', requireRole('editor'), (req: AuthedRequest, res) => {
-    const db = getDb();
-    const { scheduledFor, notes } = req.body ?? {};
-    const content = db
-      .prepare('SELECT * FROM generated_content WHERE id = ? AND workspace_id = ?')
-      .get(String(req.params.contentId), req.auth!.workspaceId) as Record<string, any> | undefined;
-    if (!content) {
-      res.status(404).json({ error: 'Content not found' });
-      return;
+  router.post('/content/:contentId/submit-approval', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const item = submitForApproval({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+        notes: req.body?.notes ? String(req.body.notes) : undefined,
+      });
+      res.json({ status: 'REVIEW', item });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
     }
+  });
 
-    const nextStatus = scheduledFor ? 'SCHEDULED' : 'APPROVED';
-    db.prepare(
-      `UPDATE generated_content
-       SET lifecycle_status = ?, requires_approval = 0, scheduled_for = COALESCE(?, scheduled_for), updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(nextStatus, scheduledFor || null, content.id);
+  router.post('/content/:contentId/request-edits', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const item = requestContentEdits({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+        notes: String(req.body?.notes || ''),
+      });
+      res.json({ status: 'DRAFT', item });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
 
+  router.post('/content/:contentId/approve', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const { scheduledFor, timezone, publishNow, notes, allowCrossPageDuplicate, allowDuplicate } = req.body ?? {};
+      const content = db
+        .prepare('SELECT * FROM generated_content WHERE id = ? AND workspace_id = ?')
+        .get(String(req.params.contentId), req.auth!.workspaceId) as Record<string, any> | undefined;
+      if (!content) {
+        res.status(404).json({ error: 'Content not found' });
+        return;
+      }
 
-    db.prepare(
-      `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
-       VALUES (?, ?, ?, ?, 'APPROVED', ?)`
-    ).run(generateId('apr'), req.auth!.workspaceId, content.id, req.auth!.userId, String(notes || 'Approved by operator'));
+      db.prepare(
+        `UPDATE generated_content
+         SET lifecycle_status = 'APPROVED', requires_approval = 0, edit_notes = '', updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(content.id);
 
-    recordLearningFeedback({
-      workspaceId: req.auth!.workspaceId,
-      pageId: content.page_id,
-      feedbackType: 'POST_APPROVAL',
-      referenceId: content.id,
-      actorUserId: req.auth!.userId,
-      extractedPreference: `Approved ${content.content_category} angle: "${String(content.headline).slice(0, 80)}"`,
-    });
+      db.prepare(
+        `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, action_type, notes)
+         VALUES (?, ?, ?, ?, 'APPROVED', ?, ?)`
+      ).run(
+        generateId('apr'),
+        req.auth!.workspaceId,
+        content.id,
+        req.auth!.userId,
+        publishNow ? 'APPROVE_AND_PUBLISH' : scheduledFor ? 'APPROVE_AND_SCHEDULE' : 'APPROVED',
+        String(notes || 'Approved by operator')
+      );
 
-    logAuditEvent({
-      workspaceId: req.auth!.workspaceId,
-      actorUserId: req.auth!.userId,
-      pageId: content.page_id,
-      action: 'CONTENT_APPROVED',
-      resourceType: 'generated_content',
-      resourceId: content.id,
-    });
-    res.json({ status: nextStatus });
+      recordLearningFeedback({
+        workspaceId: req.auth!.workspaceId,
+        pageId: content.page_id,
+        feedbackType: 'POST_APPROVAL',
+        referenceId: content.id,
+        actorUserId: req.auth!.userId,
+        extractedPreference: `Approved ${content.content_category} angle: "${String(content.headline).slice(0, 80)}"`,
+      });
+
+      logAuditEvent({
+        workspaceId: req.auth!.workspaceId,
+        actorUserId: req.auth!.userId,
+        pageId: content.page_id,
+        action: 'CONTENT_APPROVED',
+        resourceType: 'generated_content',
+        resourceId: content.id,
+      });
+
+      if (publishNow) {
+        const pubResult = await publishPostToTargetPages({
+          workspaceId: req.auth!.workspaceId,
+          contentId: content.id,
+          actorUserId: req.auth!.userId,
+          allowCrossPageDuplicate: Boolean(allowCrossPageDuplicate),
+          allowDuplicate: Boolean(allowDuplicate),
+        });
+        const item = getUnifiedContentById(req.auth!.workspaceId, content.id);
+        res.json({ status: pubResult.lifecycleStatus, publishResult: pubResult, item });
+        return;
+      }
+
+      if (scheduledFor) {
+        const sched = scheduleUnifiedContent({
+          workspaceId: req.auth!.workspaceId,
+          userId: req.auth!.userId,
+          contentId: content.id,
+          scheduledFor: String(scheduledFor),
+          timezone: timezone ? String(timezone) : undefined,
+          allowCrossPageDuplicate: Boolean(allowCrossPageDuplicate),
+          allowDuplicate: Boolean(allowDuplicate),
+        });
+        res.json({ status: 'SCHEDULED', scheduledFor: sched.scheduledFor, timezone: sched.timezone, item: sched.content });
+        return;
+      }
+
+      const item = getUnifiedContentById(req.auth!.workspaceId, content.id);
+      res.json({ status: 'APPROVED', item });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
   });
 
   router.post('/content/:contentId/reject', requireRole('editor'), (req: AuthedRequest, res) => {
@@ -1300,8 +1606,8 @@ export function createApiRouter() {
       content.id
     );
     db.prepare(
-      `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, notes)
-       VALUES (?, ?, ?, ?, 'REJECTED', ?)`
+      `INSERT INTO content_approvals (id, workspace_id, content_id, reviewer_user_id, decision, action_type, notes)
+       VALUES (?, ?, ?, ?, 'REJECTED', 'REJECTED', ?)`
     ).run(generateId('apr'), req.auth!.workspaceId, content.id, req.auth!.userId, String(notes || 'Rejected'));
 
     recordLearningFeedback({
@@ -1316,52 +1622,71 @@ export function createApiRouter() {
   });
 
   router.post('/content/:contentId/cancel', requireRole('editor'), (req: AuthedRequest, res) => {
-    const db = getDb();
-    db.prepare(
-      "UPDATE generated_content SET lifecycle_status = 'CANCELLED', updated_at = datetime('now') WHERE id = ? AND workspace_id = ?"
-    ).run(String(req.params.contentId), req.auth!.workspaceId);
-    res.json({ status: 'CANCELLED' });
+    try {
+      const item = cancelUnifiedContent({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+      });
+      res.json({ status: 'CANCELLED', item });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/content/:contentId/pause', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const item = pauseScheduledContent({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+      });
+      res.json({ isPaused: true, item });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/content/:contentId/resume', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const item = resumeScheduledContent({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+      });
+      res.json({ isPaused: false, item });
+    } catch (err: unknown) {
+      sendRouteError(res, err, 400);
+    }
   });
 
   router.post('/content/:contentId/schedule', requireRole('editor'), (req: AuthedRequest, res) => {
-    const db = getDb();
-    const { scheduledFor } = req.body ?? {};
-    if (!scheduledFor) {
-      res.status(400).json({ error: 'scheduledFor ISO timestamp is required' });
-      return;
+    try {
+      const { scheduledFor, timezone, allowCrossPageDuplicate, allowDuplicate } = req.body ?? {};
+      if (!scheduledFor) {
+        res.status(400).json({ error: 'scheduledFor ISO timestamp is required' });
+        return;
+      }
+      const result = scheduleUnifiedContent({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        contentId: String(req.params.contentId),
+        scheduledFor: String(scheduledFor),
+        timezone: timezone ? String(timezone) : undefined,
+        allowCrossPageDuplicate: Boolean(allowCrossPageDuplicate),
+        allowDuplicate: Boolean(allowDuplicate),
+      });
+      res.json({
+        status: 'SCHEDULED',
+        scheduledFor: result.scheduledFor,
+        timezone: result.timezone,
+        item: result.content,
+        duplicateWarning: result.duplicateWarning,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to schedule post';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
-    const content = db
-      .prepare('SELECT * FROM generated_content WHERE id = ? AND workspace_id = ?')
-      .get(String(req.params.contentId), req.auth!.workspaceId) as Record<string, any> | undefined;
-    if (!content) {
-      res.status(404).json({ error: 'Content not found' });
-      return;
-    }
-    // Duplicate guard at scheduling time
-    const media = db.prepare('SELECT media_url FROM generated_media WHERE content_id = ? AND is_selected = 1 LIMIT 1').get(content.id) as { media_url?: string } | undefined;
-    const dup = checkDuplicateContent({
-      workspaceId: req.auth!.workspaceId,
-      pageId: content.page_id,
-      contentId: content.id,
-      text: `${content.headline || ''} ${content.body_text || ''} ${parseJsonSafe<string[]>(content.hashtags_json, []).join(' ')}`,
-      mediaUrl: media?.media_url ?? null,
-      scheduledFor: String(scheduledFor),
-      contentType: content.content_category || 'post',
-    });
-    if (dup.status === 'EXACT_DUPLICATE' || dup.status === 'SCHEDULED_DUPLICATE') {
-      res.status(400).json({ error: `Content blocked: ${dup.reason}` });
-      return;
-    }
-    if (dup.status === 'HIGHLY_SIMILAR' && dup.matchedPageId === content.page_id) {
-      res.status(400).json({ error: `Content blocked: ${dup.reason}` });
-      return;
-    }
-    db.prepare(
-      `UPDATE generated_content
-       SET lifecycle_status = 'SCHEDULED', scheduled_for = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(String(scheduledFor), content.id);
-    res.json({ status: 'SCHEDULED', scheduledFor });
   });
 
   router.post('/content/:contentId/publish-now', requireRole('editor'), async (req: AuthedRequest, res) => {
@@ -1374,16 +1699,44 @@ export function createApiRouter() {
         res.status(404).json({ error: 'Content not found' });
         return;
       }
-      if (content.lifecycle_status === 'DRAFT' || content.lifecycle_status === 'REVIEW') {
-        db.prepare("UPDATE generated_content SET lifecycle_status = 'APPROVED' WHERE id = ?").run(content.id);
+      if (['DRAFT', 'REVIEW', 'CANCELLED'].includes(content.lifecycle_status)) {
+        db.prepare("UPDATE generated_content SET lifecycle_status = 'APPROVED', is_paused = 0 WHERE id = ?").run(content.id);
       }
+
+      const { allowCrossPageDuplicate, allowDuplicate } = req.body ?? {};
+      const targetCount = (
+        db
+          .prepare('SELECT COUNT(*) as c FROM content_page_targets WHERE content_id = ? AND workspace_id = ?')
+          .get(content.id, req.auth!.workspaceId) as { c: number }
+      ).c;
+
+      if (targetCount > 1) {
+        const fanout = await publishPostToTargetPages({
+          workspaceId: req.auth!.workspaceId,
+          contentId: content.id,
+          actorUserId: req.auth!.userId,
+          allowCrossPageDuplicate: Boolean(allowCrossPageDuplicate),
+          allowDuplicate: Boolean(allowDuplicate),
+        });
+        const item = getUnifiedContentById(req.auth!.workspaceId, content.id);
+        if (fanout.succeededCount === 0 && fanout.results[0]?.error) {
+          res.status(400).json({ error: fanout.results[0].error, ...fanout, item });
+          return;
+        }
+        res.json({ ...fanout, item });
+        return;
+      }
+
       const result = await publishPostToMeta({
         workspaceId: req.auth!.workspaceId,
         pageId: content.page_id,
         contentId: content.id,
         actorUserId: req.auth!.userId,
+        allowCrossPageDuplicate: Boolean(allowCrossPageDuplicate),
+        allowDuplicate: Boolean(allowDuplicate),
       });
-      res.json(result);
+      const item = getUnifiedContentById(req.auth!.workspaceId, content.id);
+      res.json({ ...result, item });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -1404,64 +1757,271 @@ export function createApiRouter() {
     res.json({ posts });
   });
 
-  // ---- COMMUNITY INBOX ----
+  // ---- HYBRID CUSTOMER ENGAGEMENT CENTER (UNIFIED COMMENTS + MESSENGER + AI AUTOPILOT) ----
   router.get('/community/conversations', (req: AuthedRequest, res) => {
-    const db = getDb();
-    const pageId = req.query.pageId ? String(req.query.pageId) : null;
-    const status = req.query.status ? String(req.query.status) : null;
-
-    let sql = `
-      SELECT c.*, fp.page_name
-      FROM conversations c
-      JOIN facebook_pages fp ON fp.id = c.page_id
-      WHERE c.workspace_id = ?
-    `;
-    const args: string[] = [req.auth!.workspaceId];
-    if (pageId) {
-      sql += ' AND c.page_id = ?';
-      args.push(pageId);
-    }
-    if (status) {
-      sql += ' AND c.status = ?';
-      args.push(status);
-    }
-    sql += ' ORDER BY c.last_message_at DESC LIMIT 50';
-
-    const conversations = db.prepare(sql).all(...args) as Array<Record<string, any>>;
-
-    // Single query for all messages across the returned conversations
-    // (avoids N+1 — was one query per conversation).
-    const convIds = conversations.map((c) => c.id);
-    const messagesByConv = new Map<string, Array<Record<string, any>>>();
-    if (convIds.length > 0) {
-      const placeholders = convIds.map(() => '?').join(',');
-      const allMessages = db
-        .prepare(
-          `SELECT cm.*, ar.reply_text, ar.reply_mode, ar.status as ai_reply_status, ar.sent_at
-           FROM comments cm
-           LEFT JOIN ai_replies ar ON ar.comment_id = cm.id
-           WHERE cm.conversation_id IN (${placeholders})
-           ORDER BY cm.received_at ASC`
-        )
-        .all(...convIds) as Array<Record<string, any>>;
-      for (const m of allMessages) {
-        const key = String(m.conversation_id);
-        if (!messagesByConv.has(key)) messagesByConv.set(key, []);
-        messagesByConv.get(key)!.push(m);
+    try {
+      const filterParam = req.query.filter ? (String(req.query.filter) as InboxFilterBucket) : undefined;
+      const legacyStatus = req.query.status ? String(req.query.status) : null;
+      let effectiveFilter: InboxFilterBucket = filterParam || 'all';
+      if (!filterParam && legacyStatus) {
+        if (legacyStatus === 'RESOLVED') effectiveFilter = 'resolved';
+        else if (legacyStatus === 'ESCALATED') effectiveFilter = 'needs_attention';
+        else if (legacyStatus === 'OPEN') effectiveFilter = 'all';
       }
+
+      const out = listEngagementConversations({
+        workspaceId: req.auth!.workspaceId,
+        pageId: req.query.pageId ? String(req.query.pageId) : null,
+        filter: effectiveFilter,
+        handlingMode: req.query.handlingMode ? String(req.query.handlingMode) : null,
+        sentiment: req.query.sentiment ? String(req.query.sentiment) : null,
+        customer: req.query.customer ? String(req.query.customer) : null,
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : null,
+        toDate: req.query.toDate ? String(req.query.toDate) : null,
+        search: req.query.search ? String(req.query.search) : null,
+      });
+
+      if (!filterParam && legacyStatus === 'OPEN') {
+        out.conversations = out.conversations.filter((c: any) => c.status === 'OPEN');
+      }
+
+      res.json(out);
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
     }
+  });
 
-    const enriched = conversations.map((conv) => ({
-      ...conv,
-      messages: messagesByConv.get(String(conv.id)) ?? [],
-    }));
+  router.get('/community/conversations/:conversationId', (req: AuthedRequest, res) => {
+    try {
+      const detail = getConversationDetail(req.auth!.workspaceId, String(req.params.conversationId));
+      res.json({ conversation: detail });
+    } catch (err: any) {
+      sendRouteError(res, err, 404);
+    }
+  });
 
-    res.json({ conversations: enriched });
+  router.post('/community/conversations/:conversationId/read', (req: AuthedRequest, res) => {
+    try {
+      res.json(markConversationRead(req.auth!.workspaceId, String(req.params.conversationId)));
+    } catch (err: any) {
+      sendRouteError(res, err, 404);
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/reply', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const { commentId, replyText, attachments, wasAiGenerated, wasHumanEdited, wasHumanApproved, resolveAfterSend } =
+        req.body ?? {};
+      const result = await sendManualEngagementReply({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        conversationId: String(req.params.conversationId),
+        commentId: commentId ? String(commentId) : null,
+        replyText: replyText !== undefined ? String(replyText) : '',
+        attachments: Array.isArray(attachments) ? attachments : [],
+        wasAiGenerated: Boolean(wasAiGenerated),
+        wasHumanEdited: Boolean(wasHumanEdited),
+        wasHumanApproved: Boolean(wasHumanApproved),
+        resolveAfterSend: Boolean(resolveAfterSend),
+      });
+      res.json(result);
+    } catch (err: any) {
+      const status = err?.failedMessageId ? 400 : 400;
+      res.status(status).json({
+        error: err?.message || 'Failed to send reply',
+        failedMessageId: err?.failedMessageId,
+        conversation: err?.conversation,
+      });
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/takeover', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const conversation = takeOverConversation({
+        workspaceId: req.auth!.workspaceId,
+        conversationId: String(req.params.conversationId),
+        userId: req.auth!.userId,
+        reason: req.body?.reason ? String(req.body.reason) : undefined,
+      });
+      res.json({ conversation });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/pause-ai', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const conversation = pauseConversationAI({
+        workspaceId: req.auth!.workspaceId,
+        conversationId: String(req.params.conversationId),
+        userId: req.auth!.userId,
+        reason: req.body?.reason ? String(req.body.reason) : undefined,
+      });
+      res.json({ conversation });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/resume-ai', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const conversation = resumeConversationAI({
+        workspaceId: req.auth!.workspaceId,
+        conversationId: String(req.params.conversationId),
+        userId: req.auth!.userId,
+        handlingMode: req.body?.handlingMode,
+        reason: req.body?.reason ? String(req.body.reason) : undefined,
+      });
+      res.json({ conversation });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.patch('/community/conversations/:conversationId/mode', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const conversation = setConversationHandlingMode({
+        workspaceId: req.auth!.workspaceId,
+        conversationId: String(req.params.conversationId),
+        userId: req.auth!.userId,
+        handlingMode: String(req.body?.handlingMode || 'INHERIT') as any,
+        reason: req.body?.reason ? String(req.body.reason) : undefined,
+      });
+      res.json({ conversation });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/resolve', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const conversation = resolveOrReopenConversation({
+        workspaceId: req.auth!.workspaceId,
+        conversationId: String(req.params.conversationId),
+        userId: req.auth!.userId,
+        resolved: true,
+      });
+      res.json({ resolved: true, conversation });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/reopen', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const conversation = resolveOrReopenConversation({
+        workspaceId: req.auth!.workspaceId,
+        conversationId: String(req.params.conversationId),
+        userId: req.auth!.userId,
+        resolved: false,
+      });
+      res.json({ resolved: false, conversation });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/ai-assist', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const result = await runManualAIAssist({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        conversationId: String(req.params.conversationId),
+        commentId: req.body?.commentId ? String(req.body.commentId) : null,
+        action: String(req.body?.action || 'generate_reply') as any,
+        draftText: req.body?.draftText !== undefined ? String(req.body.draftText) : undefined,
+        targetLanguage: req.body?.targetLanguage ? String(req.body.targetLanguage) : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/conversations/:conversationId/lead', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const result = upsertLeadFromConversation({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        conversationId: String(req.params.conversationId),
+        leadName: req.body?.leadName ? String(req.body.leadName) : undefined,
+        customerInterest: req.body?.customerInterest ? String(req.body.customerInterest) : undefined,
+        leadCategory: req.body?.leadCategory,
+        priority: req.body?.priority,
+        status: req.body?.status,
+        followUpNotes: req.body?.followUpNotes !== undefined ? String(req.body.followUpNotes) : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/messages/:messageId/retry', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const out = await retryFailedEngagementMessage({
+        workspaceId: req.auth!.workspaceId,
+        userId: req.auth!.userId,
+        messageId: String(req.params.messageId),
+      });
+      res.json(out);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Retry failed' });
+    }
+  });
+
+  router.post('/community/sync', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const page = assertPageInWorkspace(req.auth!.workspaceId, String(req.body?.pageId));
+      const channel = String(req.body?.channel || 'all');
+      let commentsResult: Record<string, unknown> | null = null;
+      let messengerResult: Record<string, unknown> | null = null;
+
+      if (channel === 'all' || channel === 'comments') {
+        try {
+          commentsResult = (await syncPageCommentsFallback(req.auth!.workspaceId, page.id)) as Record<string, unknown>;
+        } catch (err: any) {
+          commentsResult = { error: err?.message || 'Comment sync failed' };
+          if (err?.code === 'TOKEN_EXPIRED' || err?.code === 'PAGE_ACCESS_REVOKED') {
+            emitEngagementAlert({
+              workspaceId: req.auth!.workspaceId,
+              pageId: page.id,
+              alertType: 'TOKEN_EXPIRED',
+              severity: 'critical',
+              title: `Facebook token expired for ${page.page_name}`,
+              whatHappened: err.message,
+              whyItMatters: 'Comments and Messenger replies cannot sync or send until reconnected.',
+              recommendedAction: 'Reconnect Facebook Page in Integration Center.',
+              actionPayload: { section: 'integrations', pageId: page.id },
+              dedupeKey: `tok_exp_${page.id}`,
+            });
+          }
+        }
+      }
+
+      if (channel === 'all' || channel === 'messenger') {
+        try {
+          messengerResult = (await syncPageMessengerFallback(req.auth!.workspaceId, page.id)) as Record<string, unknown>;
+        } catch (err: any) {
+          messengerResult = { error: err?.message || 'Messenger sync failed' };
+        }
+      }
+
+      res.json({
+        pageId: page.id,
+        comments: commentsResult,
+        messenger: messengerResult,
+        syncedComments: Number((commentsResult as any)?.syncedComments || 0),
+        syncedMessages: Number((messengerResult as any)?.syncedMessages || 0),
+      });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
   });
 
   router.post('/community/simulate-comment', requireRole('editor'), async (req: AuthedRequest, res) => {
     try {
-      const { pageId, authorName, message, threadId } = req.body ?? {};
+      const { pageId, authorName, message, threadId, channel } = req.body ?? {};
       const page = assertPageInWorkspace(req.auth!.workspaceId, String(pageId));
       if (!message || String(message).trim().length === 0) {
         res.status(400).json({ error: 'Comment message is required' });
@@ -1469,26 +2029,34 @@ export function createApiRouter() {
       }
 
       const db = getDb();
-      const metaThreadId = String(threadId || `thread_${page.id}_${Date.now()}`);
+      const isDm = String(channel || '').toUpperCase() === 'MESSENGER' || String(channel || '').toUpperCase() === 'DM';
+      const metaThreadId = String(threadId || `${isDm ? 'dm_' : ''}thread_${page.id}_${Date.now()}`);
       const convId = generateId('cnv');
 
       db.prepare(
-        `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO conversations (id, workspace_id, page_id, meta_thread_id, participant_name, participant_meta_id, channel_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(page_id, meta_thread_id) DO UPDATE SET last_message_at = datetime('now')`
-      ).run(convId, req.auth!.workspaceId, page.id, metaThreadId, String(authorName || 'Alex Rivera'));
+      ).run(
+        convId,
+        req.auth!.workspaceId,
+        page.id,
+        metaThreadId,
+        String(authorName || 'Alex Rivera'),
+        isDm ? `psid_${Date.now()}` : null,
+        isDm ? 'MESSENGER' : 'COMMENT'
+      );
 
       const conv = db
         .prepare('SELECT id FROM conversations WHERE page_id = ? AND meta_thread_id = ?')
         .get(page.id, metaThreadId) as { id: string };
 
-
       const commentId = generateId('cmt');
-      const metaCommentId = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const metaCommentId = `${isDm ? 'dm_' : ''}cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       db.prepare(
-        `INSERT INTO comments (id, workspace_id, page_id, conversation_id, meta_comment_id, author_name, message)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO comments (id, workspace_id, page_id, conversation_id, meta_comment_id, author_name, author_meta_id, message, channel)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         commentId,
         req.auth!.workspaceId,
@@ -1496,22 +2064,27 @@ export function createApiRouter() {
         conv.id,
         metaCommentId,
         String(authorName || 'Alex Rivera'),
-        String(message).trim()
+        isDm ? `psid_${Date.now()}` : null,
+        String(message).trim(),
+        isDm ? 'DM' : 'COMMENT'
       );
 
-      recordActivity({
-        workspaceId: req.auth!.workspaceId,
-        eventType: 'COMMENT_RECEIVED',
-        source: 'facebook',
-        pageId: page.id,
-        relatedRecordId: commentId,
-        title: `New comment on ${page.page_name}`,
-        description: `${String(authorName || 'Customer')}: "${String(message).trim().slice(0, 140)}"`,
-        actorName: String(authorName || ''),
-        status: 'INFO',
-        idempotencyKey: `comment_${metaCommentId}`,
-      });
+      db.prepare('UPDATE conversations SET unread_count = unread_count + 1 WHERE id = ?').run(conv.id);
 
+      emitEngagementAlert({
+        workspaceId: req.auth!.workspaceId,
+        pageId: page.id,
+        alertType: isDm ? 'NEW_MESSENGER' : 'NEW_COMMENT',
+        severity: 'low',
+        title: `New ${isDm ? 'Messenger message' : 'comment'} on ${page.page_name}`,
+        whatHappened: `${String(authorName || 'Customer')}: "${String(message).trim().slice(0, 140)}"`,
+        whyItMatters: 'Prompt replies improve customer conversion and response rate.',
+        recommendedAction: 'Reply in the Hybrid Engagement Center.',
+        actionPayload: { section: 'inbox', pageId: page.id, conversationId: conv.id },
+        dedupeKey: `incoming_${metaCommentId}`,
+        actorName: String(authorName || ''),
+        relatedRecordId: commentId,
+      });
 
       const result = await aiOrchestrator.processIncomingComment(
         req.auth!.workspaceId,
@@ -1527,7 +2100,7 @@ export function createApiRouter() {
 
   router.post('/community/comments/:commentId/reply', requireRole('editor'), async (req: AuthedRequest, res) => {
     try {
-      const { replyText } = req.body ?? {};
+      const { replyText, wasAiGenerated, wasHumanEdited, wasHumanApproved, resolveAfterSend } = req.body ?? {};
       if (!replyText || String(replyText).trim().length === 0) {
         res.status(400).json({ error: 'Reply text is required' });
         return;
@@ -1541,82 +2114,67 @@ export function createApiRouter() {
         return;
       }
 
-      const existing = db.prepare('SELECT id FROM ai_replies WHERE comment_id = ?').get(comment.id);
-      if (existing) {
-        res.status(409).json({ error: 'A reply has already been sent for this comment' });
-        return;
-      }
-
-      // Messenger DMs reply via the Send API; comments via the comments edge.
-      let dispatch: { metaReplyId: string | null; mode?: string };
-      if (comment.channel === 'DM') {
-        const conv = db
-          .prepare('SELECT participant_meta_id FROM conversations WHERE id = ?')
-          .get(comment.conversation_id) as { participant_meta_id?: string } | undefined;
-        if (!conv?.participant_meta_id) {
-          res.status(400).json({ error: 'Cannot reply: Messenger recipient ID missing for this thread' });
-          return;
-        }
-        dispatch = await sendMessengerReply({
-          pageId: comment.page_id,
-          recipientPsid: conv.participant_meta_id,
-          message: String(replyText).trim(),
-        });
-      } else {
-        dispatch = await dispatchMetaCommentReply({
-          pageId: comment.page_id,
-          metaCommentId: comment.meta_comment_id,
-          message: String(replyText).trim(),
-        });
-      }
-
-      const replyId = generateId('rep');
-      db.prepare(
-        `INSERT INTO ai_replies (
-          id, workspace_id, page_id, comment_id, conversation_id, reply_text,
-          reply_mode, meta_reply_id, idempotency_key, status
-        ) VALUES (?, ?, ?, ?, ?, ?, 'MANUAL_APPROVED', ?, ?, ?)`
-      ).run(
-        replyId,
-        req.auth!.workspaceId,
-        comment.page_id,
-        comment.id,
-        comment.conversation_id,
-        String(replyText).trim(),
-        dispatch.metaReplyId,
-        `manual_reply_${comment.id}`,
-        'SENT'
-      );
-
-      db.prepare("UPDATE comments SET reply_status = 'REPLIED' WHERE id = ?").run(comment.id);
-      db.prepare("UPDATE conversations SET status = 'RESOLVED', last_message_at = datetime('now') WHERE id = ?").run(
-        comment.conversation_id
-      );
-
-      recordLearningFeedback({
+      const out = await sendManualEngagementReply({
         workspaceId: req.auth!.workspaceId,
-        pageId: comment.page_id,
-        feedbackType: 'REPLY_CORRECTION',
-        referenceId: comment.id,
-        actorUserId: req.auth!.userId,
-        originalExcerpt: comment.message.slice(0, 200),
-        correctedExcerpt: String(replyText).trim().slice(0, 200),
-        extractedPreference: `Human reply tone/answer guidance for ${comment.topic || 'customer inquiry'}`,
+        userId: req.auth!.userId,
+        conversationId: comment.conversation_id,
+        commentId: comment.id,
+        replyText: String(replyText),
+        wasAiGenerated: Boolean(wasAiGenerated),
+        wasHumanEdited: Boolean(wasHumanEdited),
+        wasHumanApproved: Boolean(wasHumanApproved),
+        resolveAfterSend: Boolean(resolveAfterSend),
       });
 
-      res.json({ replyId, dispatch });
+      res.json({
+        replyId: out.messageId,
+        dispatch: { mode: 'LIVE_META', metaReplyId: out.metaMessageId },
+        conversation: out.conversation,
+      });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  router.post('/community/conversations/:conversationId/resolve', requireRole('editor'), (req: AuthedRequest, res) => {
-    const db = getDb();
-    db.prepare("UPDATE conversations SET status = 'RESOLVED' WHERE id = ? AND workspace_id = ?").run(
-      String(req.params.conversationId),
-      req.auth!.workspaceId
-    );
-    res.json({ resolved: true });
+  router.post('/community/comments/:commentId/handled', requireRole('editor'), (req: AuthedRequest, res) => {
+    try {
+      const conversation = markCommentHandledLocally({
+        workspaceId: req.auth!.workspaceId,
+        commentId: String(req.params.commentId),
+        userId: req.auth!.userId,
+        handled: req.body?.handled !== false,
+      });
+      res.json({ conversation });
+    } catch (err: any) {
+      sendRouteError(res, err, 400);
+    }
+  });
+
+  router.post('/community/comments/:commentId/hide', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const conversation = await hideOrUnhideEngagementComment({
+        workspaceId: req.auth!.workspaceId,
+        commentId: String(req.params.commentId),
+        userId: req.auth!.userId,
+        hidden: req.body?.hidden !== false,
+      });
+      res.json({ conversation });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  router.delete('/community/comments/:commentId', requireRole('editor'), async (req: AuthedRequest, res) => {
+    try {
+      const conversation = await deleteEngagementComment({
+        workspaceId: req.auth!.workspaceId,
+        commentId: String(req.params.commentId),
+        userId: req.auth!.userId,
+      });
+      res.json({ conversation });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
   });
 
   // ---- LEAD INTELLIGENCE & CRM ----
@@ -2476,6 +3034,11 @@ export function createApiRouter() {
       notifyHighIntentLead,
       notifyWeeklyStrategy,
       notifyTokenExpiry,
+      notifyNewComment,
+      notifyNewMessenger,
+      notifyHumanHandoff,
+      notifyReplyFailure,
+      notifyWebhookError,
     } = req.body ?? {};
 
     db.prepare(
@@ -2486,6 +3049,11 @@ export function createApiRouter() {
         notify_high_intent_lead = COALESCE(?, notify_high_intent_lead),
         notify_weekly_strategy = COALESCE(?, notify_weekly_strategy),
         notify_token_expiry = COALESCE(?, notify_token_expiry),
+        notify_new_comment = COALESCE(?, notify_new_comment),
+        notify_new_messenger = COALESCE(?, notify_new_messenger),
+        notify_human_handoff = COALESCE(?, notify_human_handoff),
+        notify_reply_failure = COALESCE(?, notify_reply_failure),
+        notify_webhook_error = COALESCE(?, notify_webhook_error),
         updated_at = datetime('now')
        WHERE workspace_id = ? AND user_id = ?`
     ).run(
@@ -2495,6 +3063,11 @@ export function createApiRouter() {
       notifyHighIntentLead === undefined ? null : notifyHighIntentLead ? 1 : 0,
       notifyWeeklyStrategy === undefined ? null : notifyWeeklyStrategy ? 1 : 0,
       notifyTokenExpiry === undefined ? null : notifyTokenExpiry ? 1 : 0,
+      notifyNewComment === undefined ? null : notifyNewComment ? 1 : 0,
+      notifyNewMessenger === undefined ? null : notifyNewMessenger ? 1 : 0,
+      notifyHumanHandoff === undefined ? null : notifyHumanHandoff ? 1 : 0,
+      notifyReplyFailure === undefined ? null : notifyReplyFailure ? 1 : 0,
+      notifyWebhookError === undefined ? null : notifyWebhookError ? 1 : 0,
       req.auth!.workspaceId,
       req.auth!.userId
     );

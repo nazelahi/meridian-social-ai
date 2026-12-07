@@ -241,6 +241,7 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
   globalThis.fetch = (async () =>
     new Response(JSON.stringify({ id: 'live_post_123' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
   ) as any;
+  try {
   const pages = db.prepare('SELECT * FROM facebook_pages WHERE workspace_id = ?').all(boot.workspace.id) as Array<any>;
   const autoPage = pages.find((p) => p.auto_publish_enabled === 1);
   const manualPage = pages.find((p) => p.auto_publish_enabled === 0);
@@ -439,7 +440,9 @@ test('4. Multi-Page Isolation, Content Approval, Idempotent Publishing, Replies 
       }),
     /missing or invalid/
   );
-  globalThis.fetch = realFetch;
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test('5. HTTP API Integration & RBAC Enforcement', async () => {

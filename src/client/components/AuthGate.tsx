@@ -213,7 +213,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
     `app-input w-full px-3.5 py-2.5 rounded-lg text-sm ${hasError ? 'border-red-500/70' : ''}`;
 
   return (
-    <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center p-6">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-[var(--bg-app)] flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         {/* Brand / value panel */}
         <div className="lg:col-span-5 surface-elevated rounded-2xl p-8 flex flex-col justify-between relative overflow-hidden">

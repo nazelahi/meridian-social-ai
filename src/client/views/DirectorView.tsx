@@ -1,5 +1,19 @@
-import React, { useEffect, useState } from 'react';
-import { Bot, Send, Plus, Play, CheckCircle2, Sparkles, AlertCircle } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Bot,
+  Send,
+  Plus,
+  Play,
+  CheckCircle2,
+  Sparkles,
+  AlertCircle,
+  Search,
+  Trash2,
+  User,
+  Layers,
+  ShieldAlert,
+  MessageSquare,
+} from 'lucide-react';
 import { ApiClient } from '../api.ts';
 import { PageSummary } from './DashboardAndPages.tsx';
 
@@ -36,6 +50,13 @@ export const DirectorView: React.FC<{
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Array<Record<string, any>>>([]);
   const [scopePageId, setScopePageId] = useState<string>(selectedPageId !== 'all' ? selectedPageId : '');
+  const [threadSearch, setThreadSearch] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [pendingSensitiveAction, setPendingSensitiveAction] = useState<{
+    messageId: string;
+    action: any;
+    idx: number;
+  } | null>(null);
   const [input, setInput] = useState('');
   const [asking, setAsking] = useState(false);
   const askCancelled = React.useRef(false);
@@ -93,8 +114,8 @@ export const DirectorView: React.FC<{
   };
 
   const handleDeleteThread = async (threadId: string) => {
-    if (!window.confirm('Delete this Director session and its messages?')) return;
     await api.del(`/api/director/threads/${threadId}`);
+    setConfirmDeleteId(null);
     if (activeThreadId === threadId) {
       setActiveThreadId(null);
       setMessages([]);
@@ -102,33 +123,28 @@ export const DirectorView: React.FC<{
     await loadThreads();
   };
 
-  const handleExecuteAction = async (messageId: string, action: any, idx: number) => {
+  const handleExecuteAction = async (
+    messageId: string,
+    action: any,
+    idx: number,
+    confirmed = false
+  ) => {
     const key = `${messageId}_${idx}`;
     setExecutingKey(key);
     setFeedback(null);
     try {
-      let res = await api.post<any>('/api/director/execute', {
+      const res = await api.post<any>('/api/director/execute', {
         messageId,
         actionType: action.actionType,
         pageId: action.pageId,
         briefOrGoal: action.params?.briefOrGoal,
+        ...(confirmed ? { confirmed: true } : {}),
       });
-      if (res.requiresConfirmation) {
-        const ok = window.confirm(
-          `The Director wants to run "${action.actionType}"${action.label ? ` — ${action.label}` : ''}.\n\nThis is a sensitive operation. Proceed?`
-        );
-        if (!ok) {
-          setFeedback('Action cancelled — no changes made.');
-          return;
-        }
-        res = await api.post<any>('/api/director/execute', {
-          messageId,
-          actionType: action.actionType,
-          pageId: action.pageId,
-          briefOrGoal: action.params?.briefOrGoal,
-          confirmed: true,
-        });
+      if (res.requiresConfirmation && !confirmed) {
+        setPendingSensitiveAction({ messageId, action, idx });
+        return;
       }
+      setPendingSensitiveAction(null);
       setFeedback(res.outcomeSummary);
       if (activeThreadId) await loadThreadMessages(activeThreadId);
     } catch (err: any) {
@@ -137,6 +153,23 @@ export const DirectorView: React.FC<{
       setExecutingKey(null);
     }
   };
+
+  const scopedPages = useMemo(
+    () => (scopePageId ? pages.filter((p) => p.id === scopePageId) : pages),
+    [pages, scopePageId]
+  );
+  const totalFollowers = scopedPages.reduce((sum, p) => sum + Number(p.followers_count || 0), 0);
+  const avgHealth =
+    scopedPages.length > 0
+      ? Math.round(scopedPages.reduce((sum, p) => sum + Number(p.health_score || 0), 0) / scopedPages.length)
+      : 0;
+  const activeScopePage = scopePageId ? pages.find((p) => p.id === scopePageId) : null;
+
+  const filteredThreads = useMemo(() => {
+    const q = threadSearch.trim().toLowerCase();
+    if (!q) return threads;
+    return threads.filter((t) => String(t.title || '').toLowerCase().includes(q));
+  }, [threads, threadSearch]);
 
   return (
     <div className="space-y-6">
@@ -148,7 +181,7 @@ export const DirectorView: React.FC<{
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <select
             aria-label="Director Page Scope"
             value={scopePageId}
@@ -167,12 +200,69 @@ export const DirectorView: React.FC<{
             onClick={() => {
               setActiveThreadId(null);
               setMessages([]);
+              setPendingSensitiveAction(null);
             }}
-            className="btn-accent-subtle inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer"
+            className="btn-accent-subtle inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>New Session</span>
           </button>
+        </div>
+      </div>
+
+      {/* Live Context Grounding Strip */}
+      <div className="surface-card rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-[var(--bg-selected)] border border-[var(--border-selected)] flex items-center justify-center shrink-0">
+            <Layers className="w-4 h-4 text-[var(--accent-cyan)]" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[11px] text-[var(--text-muted)] uppercase tracking-wider font-medium">
+              Operational Scope
+            </div>
+            <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
+              {activeScopePage ? activeScopePage.page_name : `All Pages (${scopedPages.length})`}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between sm:justify-start gap-6 border-t sm:border-t-0 sm:border-l border-[var(--border-subtle)] pt-3 sm:pt-0 sm:pl-4">
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">Scoped Audience</div>
+            <div className="text-sm font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+              {totalFollowers.toLocaleString()} followers
+            </div>
+          </div>
+          <div className="flex-1 max-w-[160px]">
+            <div className="flex items-center justify-between text-[11px] mb-1">
+              <span className="text-[var(--text-muted)]">Page Health</span>
+              <span className="font-mono tabular-nums text-[var(--accent-teal-hover)] font-medium">{avgHealth}%</span>
+            </div>
+            <div className="h-1.5 w-full rounded-sm bg-[var(--bg-inset)] overflow-hidden">
+              <div
+                className="h-full rounded-sm transition-all duration-300"
+                style={{
+                  width: `${Math.max(4, Math.min(100, avgHealth))}%`,
+                  backgroundColor:
+                    avgHealth >= 80
+                      ? 'var(--accent-teal)'
+                      : avgHealth >= 50
+                        ? 'var(--status-warning)'
+                        : 'var(--status-error)',
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between sm:justify-end gap-4 border-t sm:border-t-0 sm:border-l border-[var(--border-subtle)] pt-3 sm:pt-0 sm:pl-4 text-xs">
+          <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+            <MessageSquare className="w-4 h-4 text-[var(--accent-cyan)] shrink-0" />
+            <span className="tabular-nums font-mono">{threads.length} saved session(s)</span>
+          </div>
+          <span className="text-[11px] text-[var(--text-muted)] tabular-nums font-mono">
+            {messages.length} turn(s)
+          </span>
         </div>
       </div>
 
@@ -183,58 +273,152 @@ export const DirectorView: React.FC<{
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-3 surface-card rounded-2xl p-4 space-y-2 max-h-[640px] overflow-y-auto">
-          <div className="text-xs font-semibold text-[var(--text-secondary)] px-2 pb-2 border-b border-[var(--border-default)]">
-            Director Sessions
+      {pendingSensitiveAction && (
+        <div className="px-4 py-3.5 rounded-xl banner-warning text-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold">
+                Confirm sensitive operation: {pendingSensitiveAction.action.actionType}
+              </div>
+              <div className="opacity-90 mt-0.5">
+                {pendingSensitiveAction.action.label || 'This action modifies live workspace state or queued items.'}
+              </div>
+            </div>
           </div>
-          {threads.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)] px-2 py-4">Ask your first operational question to begin a session.</p>
-          ) : (
-            threads.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setActiveThreadId(t.id)}
-                className={`w-full text-left px-3 py-2.5 rounded-xl text-xs transition-colors cursor-pointer ${
-                  activeThreadId === t.id
-                    ? 'bg-[var(--bg-selected)] border border-[var(--border-selected)] text-[var(--text-primary)] shadow-[var(--glow-active)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] border border-transparent'
-                }`}
-              >
-                <div className="flex items-center gap-1">
-                  <div className="min-w-0">
-                    <div className="font-medium line-clamp-1">{t.title}</div>
-                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                      {t.message_count} messages · {String(t.updated_at).slice(0, 10)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="Delete session"
-                    onClick={(e) => { e.stopPropagation(); void handleDeleteThread(t.id); }}
-                    className="ml-auto p-1 rounded text-[var(--text-muted)] hover:text-[var(--status-error-text)] cursor-pointer shrink-0"
-                  >
-                    ×
-                  </button>
-                </div>
-              </button>
-            ))
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                void handleExecuteAction(
+                  pendingSensitiveAction.messageId,
+                  pendingSensitiveAction.action,
+                  pendingSensitiveAction.idx,
+                  true
+                )
+              }
+              className="btn-primary px-3 py-1.5 rounded-lg text-xs whitespace-nowrap cursor-pointer"
+            >
+              Confirm Execute
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPendingSensitiveAction(null);
+                setFeedback('Action cancelled — no changes made.');
+              }}
+              className="btn-secondary px-3 py-1.5 rounded-lg text-xs whitespace-nowrap cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-3 surface-card rounded-2xl p-4 flex flex-col gap-3 max-h-[680px]">
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span className="text-xs font-semibold text-[var(--text-secondary)]">Director Sessions</span>
+            <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">{threads.length}</span>
+          </div>
+
+          {threads.length > 0 && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-2.5" />
+              <input
+                value={threadSearch}
+                onChange={(e) => setThreadSearch(e.target.value)}
+                placeholder="Filter sessions..."
+                className="app-input w-full pl-8 pr-2.5 py-1.5 rounded-lg text-xs"
+              />
+            </div>
           )}
+
+          <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+            {filteredThreads.length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)] px-2 py-4">
+                {threads.length === 0
+                  ? 'Ask your first operational question to begin a session.'
+                  : 'No sessions match this filter.'}
+              </p>
+            ) : (
+              filteredThreads.map((t) => {
+                const isSelected = activeThreadId === t.id;
+                const isConfirmingDelete = confirmDeleteId === t.id;
+                return (
+                  <div
+                    key={t.id}
+                    className={`rounded-xl p-2.5 transition-colors border ${
+                      isSelected
+                        ? 'bg-[var(--bg-selected)] border-[var(--border-selected)] shadow-[var(--glow-active)]'
+                        : 'border-transparent hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          setActiveThreadId(t.id);
+                        }}
+                        className="flex-1 min-w-0 text-left cursor-pointer"
+                      >
+                        <div className="text-xs font-medium text-[var(--text-primary)] line-clamp-1">{t.title}</div>
+                        <div className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums font-mono">
+                          {t.message_count} msg · {String(t.updated_at).slice(0, 10)}
+                        </div>
+                      </button>
+                      {!isConfirmingDelete && (
+                        <button
+                          type="button"
+                          aria-label="Delete session"
+                          onClick={() => setConfirmDeleteId(t.id)}
+                          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--status-error-text)] cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    {isConfirmingDelete && (
+                      <div className="mt-2 pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-[var(--status-error-text)]">Delete session?</span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteThread(t.id)}
+                            className="btn-danger px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="btn-secondary px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                          >
+                            Keep
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
 
         <div className="lg:col-span-9 surface-card rounded-2xl flex flex-col min-h-[600px] max-h-[680px]">
           <div className="flex-1 overflow-y-auto p-6 space-y-5">
             {messages.length === 0 ? (
-              <div className="py-10 space-y-6">
-                <div className="flex items-center gap-3 text-[var(--text-primary)]">
-                  <div className="w-10 h-10 rounded-xl bg-[var(--bg-selected)] border border-[var(--border-selected)] flex items-center justify-center ai-active-glow shrink-0">
+              <div className="py-8 space-y-6">
+                <div className="flex items-center gap-3.5 text-[var(--text-primary)]">
+                  <div className="w-11 h-11 rounded-xl bg-[var(--bg-selected)] border border-[var(--border-selected)] flex items-center justify-center ai-active-glow shrink-0">
                     <Bot className="w-5 h-5 text-[var(--accent-cyan)]" />
                   </div>
                   <div>
                     <div className="text-base font-semibold">Operational Command Briefing Ready</div>
-                    <div className="text-xs text-[var(--text-muted)]">
-                      Ask about Page performance, content overlap, unanswered leads, or ask the Director to execute a campaign or draft plan.
+                    <div className="text-xs text-[var(--text-muted)] mt-0.5">
+                      Ask about Page performance, content overlap, unanswered leads, or trigger permission-checked workflows.
                     </div>
                   </div>
                 </div>
@@ -244,10 +428,15 @@ export const DirectorView: React.FC<{
                       key={q}
                       type="button"
                       onClick={() => void handleAsk(q)}
-                      className="surface-inset text-left p-4 rounded-xl hover:border-[var(--border-selected)] hover:bg-[var(--bg-elevated)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                      className="surface-inset text-left p-4 rounded-xl hover:border-[var(--border-selected)] hover:bg-[var(--bg-elevated)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer group"
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-[var(--accent-cyan)] mb-1.5" />
-                      <div>{q}</div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
+                        <span className="text-[10px] font-mono text-[var(--text-muted)] group-hover:text-[var(--accent-cyan)]">
+                          Run Directive
+                        </span>
+                      </div>
+                      <div className="leading-relaxed">{q}</div>
                     </button>
                   ))}
                 </div>
@@ -258,12 +447,20 @@ export const DirectorView: React.FC<{
                   key={m.id}
                   className={`rounded-2xl p-5 space-y-3 border ${
                     m.role === 'user'
-                      ? 'bg-[var(--bg-selected)] border-[var(--border-selected)] ml-4 sm:ml-8'
-                      : 'surface-inset mr-2 sm:mr-4'
+                      ? 'bg-[var(--bg-selected)] border-[var(--border-selected)] ml-4 sm:ml-10'
+                      : 'surface-inset mr-2 sm:mr-6'
                   }`}
                 >
-                  <div className="text-[11px] font-mono uppercase text-[var(--text-muted)]">
-                    {m.role === 'user' ? 'Operator Directive' : 'AI Marketing Director'} · {String(m.created_at).slice(11, 16)}
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono uppercase text-[var(--text-muted)]">
+                    <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] font-semibold">
+                      {m.role === 'user' ? (
+                        <User className="w-3.5 h-3.5 text-[var(--accent-cyan)]" />
+                      ) : (
+                        <Bot className="w-3.5 h-3.5 text-[var(--accent-teal-hover)]" />
+                      )}
+                      <span>{m.role === 'user' ? 'Operator Directive' : 'AI Marketing Director'}</span>
+                    </span>
+                    <span className="tabular-nums">{String(m.created_at).slice(11, 16)}</span>
                   </div>
 
                   <div className="text-sm text-[var(--text-primary)] whitespace-pre-line leading-relaxed">
@@ -271,13 +468,21 @@ export const DirectorView: React.FC<{
                   </div>
 
                   {m.role === 'assistant' && Array.isArray(m.evidence) && m.evidence.length > 0 && (
-                    <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1">
-                      <div className="text-[11px] font-medium text-[var(--accent-cyan)]">Observed Supporting Evidence</div>
-                      <ul className="list-disc list-inside text-xs text-[var(--text-secondary)] space-y-0.5">
+                    <div className="pt-2.5 border-t border-[var(--border-subtle)] space-y-1.5">
+                      <div className="text-[11px] font-semibold text-[var(--accent-cyan)] flex items-center gap-1.5">
+                        <span>Observed Supporting Evidence</span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">({m.evidence.length})</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         {m.evidence.map((ev: string, i: number) => (
-                          <li key={i}>{ev}</li>
+                          <div
+                            key={i}
+                            className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-xs text-[var(--text-secondary)] leading-snug"
+                          >
+                            {ev}
+                          </div>
                         ))}
-                      </ul>
+                      </div>
                     </div>
                   )}
 
@@ -289,7 +494,7 @@ export const DirectorView: React.FC<{
                   )}
 
                   {m.role === 'assistant' && Array.isArray(m.recommendedActions) && m.recommendedActions.length > 0 && (
-                    <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                    <div className="pt-2.5 border-t border-[var(--border-subtle)] space-y-2">
                       <div className="text-[11px] font-medium text-[var(--text-muted)]">
                         Recommended Permission-Checked Actions
                       </div>
@@ -302,7 +507,7 @@ export const DirectorView: React.FC<{
                               type="button"
                               disabled={executingKey === key}
                               onClick={() => void handleExecuteAction(m.id, act, idx)}
-                              className="btn-accent-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
+                              className="btn-accent-subtle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                             >
                               <Play className="w-3 h-3" />
                               <span>{executingKey === key ? 'Executing...' : act.label}</span>
@@ -314,13 +519,13 @@ export const DirectorView: React.FC<{
                   )}
 
                   {m.role === 'assistant' && m.id === messages[messages.length - 1]?.id && !asking && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
+                    <div className="flex flex-wrap gap-2 pt-1.5">
                       {FOLLOW_UPS.map((q) => (
                         <button
                           key={q}
                           type="button"
                           onClick={() => void handleAsk(q)}
-                          className="text-[11px] px-2.5 py-1 rounded-full border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:border-[var(--border-selected)] transition-colors cursor-pointer"
+                          className="btn-secondary text-[11px] px-2.5 py-1 rounded-lg whitespace-nowrap cursor-pointer"
                         >
                           {q}
                         </button>
@@ -350,7 +555,7 @@ export const DirectorView: React.FC<{
             }}
             className="p-4 border-t border-[var(--border-default)] flex gap-3 items-center"
           >
-            <span className="text-[10px] text-[var(--text-muted)] shrink-0 hidden sm:inline">
+            <span className="text-[11px] font-mono text-[var(--text-muted)] shrink-0 hidden sm:inline">
               Scope: {scopePageId ? (pages.find((p) => p.id === scopePageId)?.page_name || 'Page') : 'All Pages'}
             </span>
             <input
@@ -362,8 +567,12 @@ export const DirectorView: React.FC<{
             {asking ? (
               <button
                 type="button"
-                onClick={() => { askCancelled.current = true; setAsking(false); setFeedback('Request cancelled.'); }}
-                className="btn-secondary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs cursor-pointer"
+                onClick={() => {
+                  askCancelled.current = true;
+                  setAsking(false);
+                  setFeedback('Request cancelled.');
+                }}
+                className="btn-secondary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <span>Stop</span>
               </button>
@@ -371,7 +580,7 @@ export const DirectorView: React.FC<{
               <button
                 type="submit"
                 disabled={!input.trim()}
-                className="btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs cursor-pointer"
+                className="btn-primary inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>Ask Director</span>
